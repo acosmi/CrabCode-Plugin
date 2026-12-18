@@ -1,17 +1,26 @@
 {
   "name": "crabcode-media-publisher",
-  "version": "0.1.0",
-  "description": "Local-first CrabPublish Hub UI for governed multi-platform publishing previews, approvals, capability checks, evidence, and Edge coordination.",
+  "version": "0.2.0",
+  "description": "CrabPublish Hub multi-platform publishing workbench, Streamable HTTP MCP client (Acosmi OAuth 2.1), official connectors, and local Browser Edge coordination.",
   "author": {
     "name": "CrabCode"
   },
   "license": "Apache-2.0",
+  "requiredMcpServers": [
+    "crabpublish-hub"
+  ],
+  "skills": [
+    "./skills/media-publish-hub"
+  ],
+  "commands": [
+    "./commands/media-hub.md"
+  ],
   "keywords": [
     "media-publisher",
     "publishing-hub",
     "approval",
     "edge",
     "multi-platform",
-    "ui"
+    "mcp"
   ]
 }

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>CrabPublish Edge</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 16px;
+      background: #ffffff;
+      color: #111827;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    h1 { margin: 0 0 8px; font-size: 15px; }
+    .muted { color: #4b5563; font-size: 12px; margin-bottom: 12px; }
+    label { display: grid; gap: 4px; margin-bottom: 10px; font-weight: 500; }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 9px;
+      border: 1px solid #d1d5db;
+      border-radius: 7px;
+      font: inherit;
+    }
+    button {
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid #0071e3;
+      background: #0071e3;
+      color: #ffffff;
+      font-weight: 500;
+      cursor: pointer;
+      margin-top: 4px;
+    }
+    button.secondary {
+      background: #ffffff;
+      color: #111827;
+      border-color: #d1d5db;
+    }
+    #status {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #f5f5f7;
+      font-size: 12px;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <h1>CrabPublish Local Edge</h1>
+  <div class="muted">仅限 https://mp.toutiao.com 与 https://acosmi.com；不上传任何 Cookie 或本地登录态。</div>
+  <form id="pair-form">
+    <label>Hub 地址
+      <input id="hub-url" value="https://acosmi.com/publish-hub" required>
+    </label>
+    <label>一次性配对码（从 Hub 工作台获取）
+      <input id="pair-code" placeholder="cpub-pair-..." required>
+    </label>
+    <button type="submit">配对本机浏览器</button>
+  </form>
+  <button id="poll-btn" class="secondary" type="button">立即拉取待填稿任务</button>
+  <div id="status">检查配对状态中…</div>
+  <script src="popup.js"></script>
+</body>
+</html>
