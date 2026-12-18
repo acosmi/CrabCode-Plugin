@@ -275,6 +275,7 @@ jobs:
       - run: bun run build:hub
       - run: bun run test
       - name: Smoke-test compiled CrabPublish Hub Node runtime bundle
+        shell: bash
         run: |
           set -euo pipefail
           CRABPUBLISH_PORT=4197 \
