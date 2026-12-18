@@ -1,37 +1,22 @@
 name: Publish official plugin marketplace to China mirror
 
-# 把本仓(官方插件市场)打成 content-addressed zip,发布到中国镜像
-# updates.acosmi.com/crabcode/plugins/crabcode-plugins-official/{latest,<sha>.zip},
-# 并把同一 checkout 的 marketplace.json 发布到同一前缀(acosmi.com/skill 插件页
-# 同源主源与 updates.acosmi.com 远程兜底都读它)。
+# 把本仓(官方插件市场)打成确定性 content-addressed zip,发布到中国镜像
+# updates.acosmi.com/crabcode/plugins/<subdir>/{latest,<sha>.zip},
+# 并把同一 checkout 的 marketplace.json 与 .sha256 发布到同一前缀。
 #
-# 迁移史(2026-08-17 用户裁决):此工作流原住企业源码仓
-# acosmi/crabcode-source(.github/workflows/sync-plugins-to-mirror.yml),
-# 因为镜像部署密钥当时只在那边。用户裁定「插件发版应住插件仓」,遂迁入本仓,
-# 配**专用**部署密钥(见下),旧工作流同日退役。发布语义逐字节继承,含:
-#   - zip 布局契约(zip 内所有文件前缀 = marketplaces/crabcode-plugins-official/,
-#     客户端 strip 该前缀提取;exec 位经 zip 中央目录 external_attr 恢复,故必须
-#     用 `zip` 命令而非纯 deflate)
-#   - latest = 本仓 HEAD SHA(纯文本指针);{sha}.zip content-addressed 可永久缓存
-#   - 镜像瘦身清单 .crabcode-plugin/mirror-distribution.json(三方同源:本发布器
-#     与审计器 notify-mirror.yml 从同一个被审 SHA 的 checkout 读同一份清单)
-#   - 先落 zip+json+.sha256,最后切 latest 指针(原子)
-#
-# 密钥边界(为什么公开仓可以持有这个 secret):MIRROR_SSH_KEY 是**专用**
-# 写单向部署钥,服务器侧 authorized_keys 以
-#   restrict,command="rrsync -wo /var/www/updates/crabcode"
-# 锁死 —— 无 shell、无端口转发、只能 rsync 写入镜像内容目录。其爆炸半径
-# (改写镜像插件内容)与「本仓 main 被合入恶意内容后被如实发布」完全同阶,
-# 不引入任何新的信任面;它**不是**企业仓 CI 的那把钥匙,两把可独立吊销。
-# fork PR 天然读不到 secrets(GitHub 默认),workflow_dispatch 需要写权限。
-#
-# 自动发布已暂停。只能在本机测试和全局手动 CI 通过后，通过 workflow_dispatch
-# API 从 main 人工触发；仍保持 content-addressed 幂等。刻意无 schedule。
+# 安全与幂等不变量 (F13/F14):
+#   1. 仅允许 main 分支人工 workflow_dispatch。
+#   2. 非规范发布仓必须显式配置合法的 vars.MIRROR_PLUGIN_SUBDIR 且严禁写入
+#      crabcode-plugins-official，防止双仓同前缀覆写 latest 脑裂。
+#   3. 强制前置核验目标 main HEAD SHA 已有成功的 branch=main ci.yml 运行。
+#   4. 确定性打包：TZ=UTC + SOURCE_DATE_EPOCH + 排序文件列表 + zip -X -y -@。
+#   5. 同 SHA 幂等：远端已存在 ${SHA}.zip 时下载比对摘要与逐文件内容，完全一致
+#      才跳过重传 zip 保护 1 年 immutable CDN 缓存；不一致则 fail-closed 报错。
+#      无论是否跳过 zip，始终同步 marketplace.json + marketplace.json.sha256，最后切 latest。
 
 on:
   workflow_dispatch: {}
 
-# 多次手动补发可能撞车 → 串行不取消，保证 latest 指针切换有序。
 concurrency:
   group: publish-cn-mirror
   cancel-in-progress: false
@@ -41,23 +26,89 @@ jobs:
     name: Pack + publish official marketplace
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # 只允许官方仓 main 的人工触发；拒绝从功能分支发布未合并内容。
-    if: github.repository == 'acosmi/CrabCode-Plugin' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     permissions:
+      actions: read
       contents: read
     env:
       MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
       MIRROR_PATH: ${{ secrets.MIRROR_PATH }}
       MIRROR_USER: crabdeploy
       MIRROR_PUBLIC_BASE: https://updates.acosmi.com/crabcode
-      ARC_PREFIX: marketplaces/crabcode-plugins-official
 
     steps:
+      - name: Resolve and guard mirror publication target (F13)
+        env:
+          CURRENT_REPO: ${{ github.repository }}
+          CANONICAL_PUBLISHER: ${{ vars.MIRROR_CANONICAL_PUBLISHER }}
+          CONFIGURED_SUBDIR: ${{ vars.MIRROR_PLUGIN_SUBDIR }}
+        run: |
+          set -euo pipefail
+          CANONICAL="${CANONICAL_PUBLISHER:-acosmi/CrabCode-Plugin}"
+          SUBDIR="${CONFIGURED_SUBDIR:-}"
+          if [ "${CURRENT_REPO}" = "${CANONICAL}" ]; then
+            SUBDIR="${SUBDIR:-crabcode-plugins-official}"
+          else
+            if [ -z "${SUBDIR}" ]; then
+              echo "::error::Refusing to publish from non-canonical repo ${CURRENT_REPO} without explicit vars.MIRROR_PLUGIN_SUBDIR (prevents split-brain overwrite of crabcode-plugins-official)."
+              exit 1
+            fi
+            if [ "${SUBDIR}" = "crabcode-plugins-official" ]; then
+              echo "::error::Non-canonical repo ${CURRENT_REPO} must not publish into crabcode-plugins-official."
+              exit 1
+            fi
+          fi
+          case "${SUBDIR}" in
+            "" | -* | *[!a-z0-9-]*)
+              echo "::error::Invalid MIRROR_PLUGIN_SUBDIR '${SUBDIR}': must match ^[a-z0-9][a-z0-9-]*$"
+              exit 1
+              ;;
+          esac
+          {
+            echo "PLUGIN_SUBDIR=${SUBDIR}"
+            echo "PLUGIN_DIR=plugins/${SUBDIR}"
+            echo "ARC_PREFIX=marketplaces/${SUBDIR}"
+            echo "MIRROR_TARGET_BASE=${MIRROR_PUBLIC_BASE}/plugins/${SUBDIR}"
+          } >> "${GITHUB_ENV}"
+          echo "Publishing ${CURRENT_REPO} -> ${MIRROR_PUBLIC_BASE}/plugins/${SUBDIR}"
+
       - name: Checkout this marketplace at the manually dispatched main commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: marketplace-src
           fetch-depth: 1
+
+      - name: Require green main CI for target HEAD SHA (F14)
+        id: ci_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SHA="$(git -C marketplace-src rev-parse HEAD)"
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+          RUNS="${RUNNER_TEMP}/main-ci-runs.json"
+          curl -fsSL --retry 4 --retry-all-errors \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -o "${RUNS}" \
+            "https://api.github.com/repos/${CURRENT_REPO}/actions/workflows/ci.yml/runs?branch=main&per_page=100"
+          python3 - "${RUNS}" "${SHA}" <<'PY'
+          import json, sys
+          runs_path, sha = sys.argv[1], sys.argv[2]
+          runs = json.load(open(runs_path, encoding="utf-8")).get("workflow_runs", [])
+          matched = [
+              item for item in runs
+              if item.get("head_sha") == sha
+              and item.get("status") == "completed"
+              and item.get("conclusion") == "success"
+          ]
+          if not matched:
+              raise SystemExit(
+                  f"Refusing to publish {sha}: no completed/success branch=main ci.yml run found in the last 100 runs."
+              )
+          print(f"✓ Verified green main CI for {sha}: {matched[0].get('html_url')}")
+          PY
 
       - name: Validate marketplace.json (防半包发布给网站)
         run: |
@@ -72,25 +123,16 @@ jobs:
           print(f"plugins={len(plugins)} version={meta.get('version')} missing_displayName={len(miss)}")
           PY
 
-      - name: Build content-addressed zip
+      - name: Build deterministic content-addressed zip (F14)
         id: pack
         run: |
           set -euo pipefail
-          SHA="$(git -C marketplace-src rev-parse HEAD)"
-          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          SHA="${{ steps.ci_gate.outputs.sha }}"
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
           echo "Official marketplace HEAD: ${SHA}"
-          # zip 内布局:全部文件挪到 ARC_PREFIX/ 下(剔除 .git);保留可执行位。
           STAGE="zipstage/${ARC_PREFIX}"
           mkdir -p "${STAGE}"
           rsync -a --exclude='.git' marketplace-src/ "${STAGE}/"
-          # 镜像分发裁剪(W-PLUGIN-MIRROR-SLIM):可选清单
-          # .crabcode-plugin/mirror-distribution.json 声明「不进镜像 zip」的目录
-          # 前缀。三方同源契约:本发布器与审计器 notify-mirror.yml 都从**同一个
-          # checkout(同一 SHA)**读同一份清单推导文件集,构造上不可能分叉 ——
-          # 刻意不在两个 workflow 里各写一份排除表。清单不存在时两侧同样为空 =
-          # 与旧行为逐字节一致。
-          # 安全栅(两侧同款):每个前缀必须含 "/tests/" —— 清单只许裁测试资产,
-          # 构造上裁不掉运行时内容(插件 manifest / dist / skills);违规当场 fail。
           python3 - marketplace-src/.crabcode-plugin/mirror-distribution.json "${STAGE}" <<'PY'
           import json, pathlib, sys
           manifest_path, stage = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -125,7 +167,7 @@ jobs:
               reverse=True,
           ):
               try:
-                  path.rmdir()  # 只删空目录,防 zip 里残留幽灵目录项
+                  path.rmdir()
               except OSError:
                   pass
           for p, n in per_prefix.items():
@@ -133,17 +175,18 @@ jobs:
               print(f"{mark} {p} → 裁剪 {n} 个文件")
           print(f"镜像裁剪合计: {removed_files} 文件 / {removed_bytes/1048576:.2f} MB(未压缩)")
           PY
-          # ⚠️ 打包目标必须是 ${ARC_PREFIX} 整串,不能只写顶层的 "marketplaces"
-          # (W-PLUGIN-MIRROR-ARCPREFIX):`zip -ry … marketplaces` 会额外存一条
-          # **裸目录项** `marketplaces/`,不满足布局契约,被审计器判
-          # `unsafe archive entry` 而整单红。实测:
-          #   `zip -ry … marketplaces` → 条目含 `marketplaces/`;
-          #   `zip -ry … marketplaces/crabcode-plugins-official` → 不含,其余逐条相同。
-          ( cd zipstage && zip -ry "${GITHUB_WORKSPACE}/${SHA}.zip" "${ARC_PREFIX}" )
+          # Deterministic timestamps + sorted file order + strip extra attributes (-X)
+          # while preserving symlinks (-y) and executable bits in zip external_attr.
+          SOURCE_DATE_EPOCH="$(git -C marketplace-src log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          TZ=UTC find "zipstage/${ARC_PREFIX}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+          (
+            cd zipstage
+            find "${ARC_PREFIX}" -mindepth 1 \( -type f -o -type l \) | LC_ALL=C sort \
+              | TZ=UTC zip -X -y -@ "${GITHUB_WORKSPACE}/${SHA}.zip"
+          )
           printf '%s' "${SHA}" > latest
           echo "zip 大小:" && ls -la "${SHA}.zip"
-          # 自检用审计器的真判据(全称量词):**每一条**条目都必须带 ARC_PREFIX。
-          # 「至少有一条带前缀」在有无越界项两种状态下给同一个答案,照不到 bug。
           python3 - "${SHA}.zip" "${ARC_PREFIX}/" <<'PY'
           import sys, zipfile
           archive, prefix = sys.argv[1], sys.argv[2]
@@ -156,6 +199,69 @@ jobs:
               raise SystemExit(f"zip 含 {len(bad)} 条越界项(客户端会丢弃/审计器会判 unsafe): {bad[:10]}")
           print(f"✓ 全部 {len(names)} 条条目均以 {prefix} 开头")
           PY
+
+      - name: Check remote same-SHA archive idempotency (fail-closed, F14)
+        id: idempotency
+        run: |
+          set -euo pipefail
+          SHA="${{ steps.pack.outputs.sha }}"
+          ZIP_URL="${MIRROR_TARGET_BASE}/${SHA}.zip"
+          SHA_URL="${MIRROR_TARGET_BASE}/${SHA}.zip.sha256"
+          ZIP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -I "${ZIP_URL}" || echo 000)"
+          SHA_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -I "${SHA_URL}" || echo 000)"
+          echo "Remote probe: ${SHA}.zip=${ZIP_CODE}, ${SHA}.zip.sha256=${SHA_CODE}"
+          if [ "${ZIP_CODE}" = "404" ] && [ "${SHA_CODE}" = "404" ]; then
+            echo "skip_zip_upload=false" >> "${GITHUB_OUTPUT}"
+            echo "New SHA archive; will upload ${SHA}.zip and ${SHA}.zip.sha256."
+            exit 0
+          fi
+          if [ "${ZIP_CODE}" = "200" ] && [ "${SHA_CODE}" = "200" ]; then
+            WORK="${RUNNER_TEMP}/remote-idempotency"
+            mkdir -p "${WORK}"
+            curl -fsSL -o "${WORK}/${SHA}.zip" "${ZIP_URL}"
+            curl -fsSL -o "${WORK}/${SHA}.zip.sha256" "${SHA_URL}"
+            python3 - "${WORK}/${SHA}.zip" "${WORK}/${SHA}.zip.sha256" "zipstage/${ARC_PREFIX}" "${ARC_PREFIX}/" "${SHA}" <<'PY'
+          import hashlib, pathlib, re, stat, sys, zipfile
+          zip_path, sha_path, stage_dir, prefix, sha = (
+              pathlib.Path(sys.argv[1]),
+              pathlib.Path(sys.argv[2]),
+              pathlib.Path(sys.argv[3]),
+              sys.argv[4],
+              sys.argv[5],
+          )
+          record = sha_path.read_text(encoding="ascii")
+          match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)\n?", record)
+          if match is None or match.group(2) != f"{sha}.zip":
+              raise SystemExit(f"Remote {sha}.zip.sha256 has invalid format: {record!r}")
+          actual_zip_hash = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          if actual_zip_hash != match.group(1):
+              raise SystemExit(f"Remote {sha}.zip does not match remote .sha256; refusing to overwrite immutable CDN object")
+          with zipfile.ZipFile(zip_path) as bundle:
+              archived = {}
+              for info in bundle.infolist():
+                  if not info.filename.startswith(prefix):
+                      raise SystemExit(f"Remote archive contains unsafe entry: {info.filename}")
+                  if not info.is_dir():
+                      archived[info.filename[len(prefix):]] = info
+              local = {
+                  p.relative_to(stage_dir).as_posix(): p
+                  for p in stage_dir.rglob("*") if p.is_file()
+              }
+              if set(local) != set(archived):
+                  raise SystemExit("Remote same-SHA archive file set diverges from current stage; refusing to overwrite immutable CDN object")
+              for rel, local_path in local.items():
+                  info = archived[rel]
+                  if local_path.read_bytes() != bundle.read(info):
+                      raise SystemExit(f"Remote same-SHA archive content diverges on {rel}; refusing to overwrite immutable CDN object")
+                  if bool(local_path.stat().st_mode & stat.S_IXUSR) != bool((info.external_attr >> 16) & stat.S_IXUSR):
+                      raise SystemExit(f"Remote same-SHA archive exec mode diverges on {rel}; refusing to overwrite immutable CDN object")
+          print(f"✓ Remote immutable {sha}.zip verified byte-equivalent ({len(local)} files); skipping zip re-upload.")
+          PY
+            echo "skip_zip_upload=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "::error::Unexpected remote archive state (${SHA}.zip=${ZIP_CODE}, ${SHA}.zip.sha256=${SHA_CODE}); refusing partial/ambiguous publish."
+          exit 1
 
       - name: Setup deploy SSH
         env:
@@ -173,15 +279,16 @@ jobs:
           printf '%s\n' "${MIRROR_SSH_KEY}" > "${HOME}/.ssh/mirror_deploy"
           chmod 600 "${HOME}/.ssh/mirror_deploy"
           printf '%s\n' "${MIRROR_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
-          echo "RSYNC_RSH=ssh -i ${HOME}/.ssh/mirror_deploy -o IdentitiesOnly=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+          echo "RSYNC_RSH=ssh -i ${HOME}/.ssh/mirror_deploy -o IdentitiesOnly=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o StrictHostKeyChecking=yes" >> "${GITHUB_ENV}"
 
       - name: rsync to mirror plugins/ (content zip first, latest pointer last)
+        env:
+          SKIP_ZIP_UPLOAD: ${{ steps.idempotency.outputs.skip_zip_upload }}
         run: |
           set -euo pipefail
           SHA="${{ steps.pack.outputs.sha }}"
           DEST_BASE="${MIRROR_PATH:-.}"
           DEST="${MIRROR_USER}@${MIRROR_HOST}"
-          PLUGIN_DIR="plugins/crabcode-plugins-official"
           RSYNC() {
             local attempt
             for attempt in 1 2 3; do
@@ -193,34 +300,23 @@ jobs:
             done
             return 1
           }
-          # crabdeploy 的 key 被 rrsync(-wo)forced command 锁死,只准 rsync、拒绝
-          # 任意 ssh(mkdir → "is not rsync")。rsync 默认不创建多级父目录,故同步
-          # **顶层 plugins 目录**(源不带尾斜杠)到 DEST_BASE → rsync 在限定目录内
-          # 递归创建子路径,这是 rrsync 允许的标准行为,无需预建目录。
-          # ① 先传 content-addressed zip + 同 commit 的 marketplace.json
-          #    (latest 指向它们之前内容必须已就位 = 原子)
-          mkdir -p "stage/${PLUGIN_DIR}"
-          cp "${SHA}.zip" "stage/${PLUGIN_DIR}/"
-          cp marketplace-src/.crabcode-plugin/marketplace.json "stage/${PLUGIN_DIR}/marketplace.json"
-          # 校验和(W-PLUGIN-MIRROR-CHECKSUM):审计器 notify-mirror.yml 必需这两个
-          # 文件,缺任一即 fail-closed。解析正则 `([0-9a-f]{64})  ([A-Za-z0-9._-]+)\n?`:
-          # **恰两个空格 + 纯 basename**。
-          # ⚠️ 不直接重定向 `sha256sum` 原生输出:其分隔符随平台变(POSIX 文本模式
-          # `<hash>␠␠<file>` 合规;Windows/MSYS 二进制模式 `<hash>␠*<file>` 不合规)。
-          # 「靠平台默认值恰好对」会在换执行池那天静默变红 —— 故只取第一字段,
-          # printf 显式拼出审计器要的形态。与各自载荷同一次 RSYNC 上传,让
-          # 「载荷与摘要不一致」的窗口最小。
           emit_sha256() {
             printf '%s  %s\n' "$(sha256sum "$1" | cut -d' ' -f1)" "$1"
           }
+          mkdir -p "stage/${PLUGIN_DIR}"
+          if [ "${SKIP_ZIP_UPLOAD}" != "true" ]; then
+            cp "${SHA}.zip" "stage/${PLUGIN_DIR}/"
+          fi
+          cp marketplace-src/.crabcode-plugin/marketplace.json "stage/${PLUGIN_DIR}/marketplace.json"
           (
             cd "stage/${PLUGIN_DIR}"
-            emit_sha256 "${SHA}.zip" > "${SHA}.zip.sha256"
+            if [ "${SKIP_ZIP_UPLOAD}" != "true" ]; then
+              emit_sha256 "${SHA}.zip" > "${SHA}.zip.sha256"
+            fi
             emit_sha256 marketplace.json > marketplace.json.sha256
           )
           RSYNC "stage/plugins" "${DEST}:${DEST_BASE}/"
-          echo "✓ ${SHA}.zip + marketplace.json + 两个 .sha256 已就位"
-          # ② 最后切 latest 指针(原子切换;不带 --delete,不影响已传的 zip)
+          echo "✓ 载荷与 .sha256 已就位 (skip_zip_upload=${SKIP_ZIP_UPLOAD})"
           mkdir -p "stage-latest/${PLUGIN_DIR}"
           cp latest "stage-latest/${PLUGIN_DIR}/"
           RSYNC "stage-latest/plugins" "${DEST}:${DEST_BASE}/"
@@ -230,7 +326,7 @@ jobs:
         run: |
           set -euo pipefail
           SHA="${{ steps.pack.outputs.sha }}"
-          BASE="${MIRROR_PUBLIC_BASE}/plugins/crabcode-plugins-official"
+          BASE="${MIRROR_TARGET_BASE}"
           WORK="${RUNNER_TEMP}/mirror-verify"
           mkdir -p "${WORK}"
           for url in "${BASE}/latest" "${BASE}/${SHA}.zip" \
@@ -246,8 +342,6 @@ jobs:
           MP_COUNT="$(curl -fsSL "${BASE}/marketplace.json" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["plugins"]))')"
           [ "${MP_COUNT}" -gt 0 ] || { echo "::error::镜像 marketplace.json plugins 为空"; exit 1; }
           echo "✓ marketplace.json plugins=${MP_COUNT}"
-          # 校验和必须**真的**校验:只断言 200 等于只证明「有个文件在那」。这里把
-          # 审计器的两条判据(正则形态 + 摘要匹配真实字节)前移到发布当场。
           for name in "${SHA}.zip" marketplace.json; do
             curl -fsSL -o "${WORK}/${name}" "${BASE}/${name}"
             curl -fsSL -o "${WORK}/${name}.sha256" "${BASE}/${name}.sha256"

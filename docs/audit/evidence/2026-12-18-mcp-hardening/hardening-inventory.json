@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "baselineId": "mcp-offline-hardening-v1",
+  "supersedesBaselineId": "mcp-safe-baseline-v2-first-party-local",
+  "recordedOn": "2026-12-18",
+  "summary": "Hardens the sole remaining first-party local stdio sidecar (crabcode-media-ops) with explicit --no-install flags and plugin-root bunfig.toml ([install] auto = \"disable\"), records the formal retirement/removal of crabcode-html-video from the repository, and preserves the 41 paused external connectors and frozen 2026-08-22 / 2026-09-12 historical inventories verbatim.",
+  "hardened": [
+    {
+      "pluginId": "crabcode-media-ops",
+      "serverName": "mediaops",
+      "transport": "stdio",
+      "configPath": "plugins/crabcode-media-ops/.mcp.json",
+      "configSha256": "c534021d8ee0c7f34c517838e2beb178bf7a3b91f68143ca0ce30a4b6f54aee5",
+      "supersededConfigSha256": "65c5afbf0b309ce88dfdadc274c44e366ca932281c0d5945d54255bb8105179f",
+      "bunfigPath": "plugins/crabcode-media-ops/bunfig.toml",
+      "bunfigSha256": "31451210b5358300f25ae136a973fc6264d8dba7cf6a1a5494bee0d34b96535d",
+      "previousVersion": "0.4.5",
+      "hardenedVersion": "0.4.6"
+    }
+  ],
+  "retired": [
+    {
+      "pluginId": "crabcode-html-video",
+      "serverName": "html-video",
+      "transport": "stdio",
+      "retiredConfigPath": "plugins/crabcode-html-video/.mcp.json",
+      "supersededConfigSha256": "a06443a9f592837b584842a2fd77183260ab6af64156da09513c434564ff2cfd",
+      "previousVersion": "0.1.3",
+      "action": "removed-from-repository",
+      "reason": "Plugin retired and deleted from repository per owner decision (2026-12-18)"
+    }
+  ]
+}

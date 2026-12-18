@@ -2,7 +2,7 @@
   "mcpServers": {
     "mediaops": {
       "command": "bun",
-      "args": ["--no-env-file", "--cwd", "${CRABCODE_PLUGIN_ROOT}", "${CRABCODE_PLUGIN_ROOT}/dist/server.js"],
+      "args": ["--no-install", "--no-env-file", "--cwd", "${CRABCODE_PLUGIN_ROOT}", "${CRABCODE_PLUGIN_ROOT}/dist/server.js"],
       "env": {
         "MEDIAOPS_DATA_DIR": "${CRABCODE_PLUGIN_DATA}",
         "MEDIAOPS_IDENTITY_MODE": "local-editorial",

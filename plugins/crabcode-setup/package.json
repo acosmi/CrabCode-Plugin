@@ -1,0 +1,16 @@
+{
+  "name": "@crabcode/setup",
+  "version": "0.3.1",
+  "private": true,
+  "description": "Self-contained repository analyzer CLI bundle for the crabcode-setup plugin.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "bun@1.3.11",
+  "bin": {
+    "crabcode-setup": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "bun build ../../src/cli.ts --outdir dist --target node --format esm --banner '#!/usr/bin/env node'",
+    "check:distribution": "bun scripts/check-distribution.ts"
+  }
+}

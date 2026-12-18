@@ -59,12 +59,42 @@ type RestoredEntry = {
   identityInjection: string;
 };
 
+type HardenedEntry = {
+  pluginId: string;
+  serverName: string;
+  transport: string;
+  configPath: string;
+  configSha256: string;
+  supersededConfigSha256: string;
+  bunfigPath: string;
+  bunfigSha256: string;
+  previousVersion: string;
+  hardenedVersion: string;
+};
+
+type RetiredEntry = {
+  pluginId: string;
+  serverName: string;
+  transport: string;
+  retiredConfigPath: string;
+  supersededConfigSha256: string;
+  previousVersion: string;
+  action: string;
+  reason: string;
+};
+
 const allowedPlugins = [...MCP_ALLOWED_LOCAL_SERVERS.keys()].sort();
 const restore = json("docs/audit/evidence/2026-09-12-mcp-restore/restore-inventory.json") as {
   baselineId: string;
   decision: string;
   restored: RestoredEntry[];
   stillPaused: string[];
+};
+const hardening = json("docs/audit/evidence/2026-12-18-mcp-hardening/hardening-inventory.json") as {
+  baselineId: string;
+  supersedesBaselineId: string;
+  hardened: HardenedEntry[];
+  retired: RetiredEntry[];
 };
 
 describe("MCP first-party local baseline", () => {
@@ -167,50 +197,82 @@ describe("MCP first-party local baseline", () => {
       }
     }
 
+    // The 2026-08-22 containment inventory's allowedRuntime (crabcode-html-video)
+    // was formally retired and removed from the repository on 2026-12-18.
     const allowed = evidence.allowedRuntime;
-    const allowedBytes = readFileSync(path.join(root, allowed.configPath));
-    expect(allowed.pluginId).toBe(MCP_ALLOWED_PLUGIN);
-    expect(allowed.serverName).toBe(MCP_ALLOWED_SERVER);
-    expect(MCP_ALLOWED_LOCAL_SERVERS.get(allowed.pluginId)).toBe(allowed.serverName);
     expect(allowed.safeVersion).toBe(nextPatch(allowed.previousVersion));
-    expect(createHash("sha256").update(allowedBytes).digest("hex")).toBe(
-      allowed.configSha256,
-    );
-    expect(json(`plugins/${MCP_ALLOWED_PLUGIN}/.crabcode-plugin/plugin.json`).version).toBe(
-      allowed.safeVersion,
-    );
-    expect(entries.get(MCP_ALLOWED_PLUGIN).version).toBe(allowed.safeVersion);
+    expect(MCP_ALLOWED_LOCAL_SERVERS.has(allowed.pluginId)).toBe(false);
+    expect(existsSync(path.join(root, "plugins", allowed.pluginId))).toBe(false);
+    expect(existsSync(path.join(root, allowed.configPath))).toBe(false);
+    expect(entries.has(allowed.pluginId)).toBe(false);
+
+    const retiredRecord = hardening.retired.find((item) => item.pluginId === allowed.pluginId);
+    expect(retiredRecord, allowed.pluginId).toBeDefined();
+    expect(retiredRecord!.serverName).toBe(allowed.serverName);
+    expect(retiredRecord!.retiredConfigPath).toBe(allowed.configPath);
+    expect(retiredRecord!.supersededConfigSha256).toBe(allowed.configSha256);
+    expect(retiredRecord!.previousVersion).toBe(allowed.safeVersion);
+    expect(retiredRecord!.action).toBe("removed-from-repository");
+
+    expect(MCP_ALLOWED_LOCAL_SERVERS.get(MCP_ALLOWED_PLUGIN)).toBe(MCP_ALLOWED_SERVER);
+    const activeManifestVersion = json(`plugins/${MCP_ALLOWED_PLUGIN}/.crabcode-plugin/plugin.json`).version as string;
+    expect(entries.get(MCP_ALLOWED_PLUGIN).version).toBe(activeManifestVersion);
   });
 
-  // The restore inventory is the same kind of artefact as the containment one:
-  // it must name the exact bytes that were published and the exact version that
-  // carries them, or "restored" is an unverifiable claim.
-  test("the 2026-09-12 restore inventory binds to the published bytes and versions", () => {
+  // The restore inventory is frozen history; the hardening inventory supersedes
+  // its config hashes with explicit --no-install + bunfig.toml bindings while
+  // preserving an unbroken cryptographic provenance chain back to 2026-08-22/09-12.
+  test("the 2026-09-12 restore inventory and 2026-12-18 hardening inventory form an unbroken hash chain", () => {
     expect(restore.baselineId).toBe(MCP_SAFE_BASELINE_ID);
     expect(restore.decision).toBe("D-0(c)");
     expect(restore.stillPaused).toEqual([...MCP_PAUSED_PLUGINS]);
+    expect(hardening.supersedesBaselineId).toBe(MCP_SAFE_BASELINE_ID);
+    expect(hardening.hardened.map((item) => item.pluginId).sort()).toEqual(allowedPlugins);
 
     const marketplace = json(".crabcode-plugin/marketplace.json");
     for (const entry of restore.restored) {
       expect(MCP_ALLOWED_LOCAL_SERVERS.get(entry.pluginId), entry.pluginId).toBe(entry.serverName);
       expect(entry.transport, entry.pluginId).toBe("stdio");
       expect(entry.configPath, entry.pluginId).toBe(`plugins/${entry.pluginId}/.mcp.json`);
-      const bytes = readFileSync(path.join(root, entry.configPath));
-      expect(createHash("sha256").update(bytes).digest("hex"), entry.pluginId).toBe(entry.configSha256);
       expect(entry.restoredVersion, entry.pluginId).toBe(nextPatch(entry.previousVersion));
+      const hardenedEntry = hardening.hardened.find((item) => item.pluginId === entry.pluginId);
+      expect(hardenedEntry, entry.pluginId).toBeDefined();
+      expect(hardenedEntry!.supersededConfigSha256, entry.pluginId).toBe(entry.configSha256);
 
-      // The inventory records the version that carried the restore. Later
-      // releases of the same plugin move forward from it (0.4.5 on 2026-09-12
-      // added the draft-export line); they never move back below it, and the
-      // three version carriers must still agree with each other.
       const manifestVersion = json(`plugins/${entry.pluginId}/.crabcode-plugin/plugin.json`).version as string;
       const packageVersion = JSON.parse(readFileSync(path.join(root, "plugins", entry.pluginId, "package.json"), "utf8")).version as string;
       const marketplaceEntry = marketplace.plugins.find((item: any) => item.name === entry.pluginId);
       expect(versionAtLeast(manifestVersion, entry.restoredVersion), `${entry.pluginId} ${manifestVersion} < restored ${entry.restoredVersion}`).toBe(true);
       expect(packageVersion, entry.pluginId).toBe(manifestVersion);
       expect(marketplaceEntry.version, entry.pluginId).toBe(manifestVersion);
-      // Positive control: the ordering helper is not vacuous.
       expect(versionAtLeast(entry.previousVersion, entry.restoredVersion)).toBe(false);
+    }
+
+    for (const entry of hardening.hardened) {
+      expect(MCP_ALLOWED_LOCAL_SERVERS.get(entry.pluginId), entry.pluginId).toBe(entry.serverName);
+      expect(entry.transport, entry.pluginId).toBe("stdio");
+      expect(entry.configPath, entry.pluginId).toBe(`plugins/${entry.pluginId}/.mcp.json`);
+      expect(entry.bunfigPath, entry.pluginId).toBe(`plugins/${entry.pluginId}/bunfig.toml`);
+      expect(entry.hardenedVersion, entry.pluginId).toBe(nextPatch(entry.previousVersion));
+
+      const configBytes = readFileSync(path.join(root, entry.configPath));
+      const bunfigBytes = readFileSync(path.join(root, entry.bunfigPath));
+      expect(createHash("sha256").update(configBytes).digest("hex"), entry.configPath).toBe(entry.configSha256);
+      expect(createHash("sha256").update(bunfigBytes).digest("hex"), entry.bunfigPath).toBe(entry.bunfigSha256);
+
+      const manifestVersion = json(`plugins/${entry.pluginId}/.crabcode-plugin/plugin.json`).version as string;
+      const packageVersion = JSON.parse(readFileSync(path.join(root, "plugins", entry.pluginId, "package.json"), "utf8")).version as string;
+      const marketplaceEntry = marketplace.plugins.find((item: any) => item.name === entry.pluginId);
+      expect(versionAtLeast(manifestVersion, entry.hardenedVersion), `${entry.pluginId} ${manifestVersion} < hardened ${entry.hardenedVersion}`).toBe(true);
+      expect(packageVersion, entry.pluginId).toBe(manifestVersion);
+      expect(marketplaceEntry.version, entry.pluginId).toBe(manifestVersion);
+    }
+
+    for (const entry of hardening.retired) {
+      expect(MCP_ALLOWED_LOCAL_SERVERS.has(entry.pluginId), entry.pluginId).toBe(false);
+      expect(existsSync(path.join(root, "plugins", entry.pluginId)), entry.pluginId).toBe(false);
+      expect(existsSync(path.join(root, entry.retiredConfigPath)), entry.retiredConfigPath).toBe(false);
+      expect(marketplace.plugins.some((item: any) => item.name === entry.pluginId), entry.pluginId).toBe(false);
     }
   });
 

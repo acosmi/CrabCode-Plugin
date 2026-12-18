@@ -34,16 +34,19 @@ const errorsOf = (issues: Awaited<ReturnType<typeof validateMcpContract>>) =>
   issues.filter((issue) => issue.severity === "error");
 
 describe("mcp contract validator", () => {
-  test("accepts the one pinned required html-video sidecar with a committed distribution artifact", async () => {
+  test("rejects the retired html-video sidecar if re-introduced outside the allow table", async () => {
     const root = await makeTempRoot();
     await writeMarketplace(root, [{ name: "crabcode-html-video", version: "1.0.0" }]);
     await writePlugin(root, "crabcode-html-video", {
       ".crabcode-plugin/plugin.json": { name: "crabcode-html-video", version: "1.0.0", requiredMcpServers: ["html-video"] },
-      "package.json": { name: "crabcode-html-video", version: "1.0.0", scripts: { start: "bun --no-env-file dist/server.js" } },
-      ".mcp.json": { mcpServers: { "html-video": { command: "bun", args: ["--no-env-file", "${CRABCODE_PLUGIN_ROOT}/dist/server.js"] } } },
+      "package.json": { name: "crabcode-html-video", version: "1.0.0", scripts: { start: "bun --no-install --no-env-file dist/server.js" } },
+      "bunfig.toml": '[install]\nauto = "disable"\n',
+      ".mcp.json": { mcpServers: { "html-video": { command: "bun", args: ["--no-install", "--no-env-file", "${CRABCODE_PLUGIN_ROOT}/dist/server.js"] } } },
       "dist/server.js": "// bundled",
     });
-    expect(await validateMcpContract(root)).toEqual([]);
+    const messages = errorsOf(await validateMcpContract(root)).map((issue) => issue.message).join("\n");
+    expect(messages).toContain("permits .mcp.json only");
+    expect(messages).toContain("requiredMcpServers is reserved");
   });
 
   test("accepts the media-ops sidecar with host-injected user_config principals", async () => {
@@ -59,12 +62,13 @@ describe("mcp contract validator", () => {
           principal_name: { type: "string", title: "name", required: true },
         },
       },
-      "package.json": { name: "crabcode-media-ops-mcp", version: "0.4.4", scripts: { start: "bun --no-env-file dist/server.js" } },
+      "package.json": { name: "crabcode-media-ops-mcp", version: "0.4.4", scripts: { start: "bun --no-install --no-env-file dist/server.js" } },
+      "bunfig.toml": '[install]\nauto = "disable"\n',
       ".mcp.json": {
         mcpServers: {
           mediaops: {
             command: "bun",
-            args: ["--no-env-file", "${CRABCODE_PLUGIN_ROOT}/dist/server.js"],
+            args: ["--no-install", "--no-env-file", "${CRABCODE_PLUGIN_ROOT}/dist/server.js"],
             env: {
               MEDIAOPS_IDENTITY_MODE: "local-editorial",
               MEDIAOPS_TRUSTED_PRINCIPAL_ID: "${user_config.principal_id}",
@@ -181,9 +185,9 @@ describe("mcp contract validator", () => {
 
   test("rejects a remote server even when it is placed under the allowed plugin", async () => {
     const root = await makeTempRoot();
-    await writePlugin(root, "crabcode-html-video", {
-      ".crabcode-plugin/plugin.json": { name: "crabcode-html-video", version: "1.0.0", requiredMcpServers: ["html-video"] },
-      ".mcp.json": { mcpServers: { "html-video": { type: "http", url: "https://example.invalid/mcp" } } },
+    await writePlugin(root, "crabcode-media-ops", {
+      ".crabcode-plugin/plugin.json": { name: "crabcode-media-ops", version: "1.0.0", requiredMcpServers: ["mediaops"] },
+      ".mcp.json": { mcpServers: { mediaops: { type: "http", url: "https://example.invalid/mcp" } } },
     });
     const messages = errorsOf(await validateMcpContract(root)).map((issue) => issue.message).join("\n");
     expect(messages).toContain("remote/SSE server");
@@ -230,5 +234,95 @@ describe("mcp contract validator", () => {
       "package.json": { name: "staged", version: "9.9.9" },
     });
     expect(await validateMcpContract(root)).toEqual([]);
+  });
+
+  test("rejects trailing --no-install after entrypoint, missing bunfig.toml, and short-form package installers", async () => {
+    const root = await makeTempRoot();
+    await writeMarketplace(root, [{ name: "crabcode-media-ops", version: "1.0.0" }]);
+    await writePlugin(root, "crabcode-media-ops", {
+      ".crabcode-plugin/plugin.json": { name: "crabcode-media-ops", version: "1.0.0", requiredMcpServers: ["mediaops"] },
+      ".mcp.json": {
+        mcpServers: {
+          mediaops: {
+            command: "bun",
+            args: ["--no-env-file", "${CRABCODE_PLUGIN_ROOT}/dist/server.js", "--no-install"],
+          },
+        },
+      },
+      "dist/server.js": "// bundled",
+    });
+    await writePlugin(root, "installer-variants", {
+      ".crabcode-plugin/plugin.json": { name: "installer-variants", version: "1.0.0" },
+      ".mcp.json": {
+        mcpServers: {
+          a: { command: "bun", args: ["i"] },
+          b: { command: "npm", args: ["ci"] },
+          c: { command: "pnpm", args: ["add", "zod"] },
+          d: { command: "yarn", args: ["dlx", "foo"] },
+          e: { command: "bunx", args: ["bar"] },
+        },
+      },
+    });
+    const messages = errorsOf(await validateMcpContract(root)).map((issue) => issue.message).join("\n");
+    expect(messages).toContain("must pass --no-install before the script entrypoint");
+    expect(messages).toContain("must ship a plugin-root bunfig.toml");
+    expect(messages).toContain('server "a" installs dependencies on launch');
+    expect(messages).toContain('server "b" installs dependencies on launch');
+    expect(messages).toContain('server "c" installs dependencies on launch');
+    expect(messages).toContain('server "d" installs dependencies on launch');
+    expect(messages).toContain('server "e" installs dependencies on launch');
+  });
+
+  test("validates hooks/hooks.json: accepts hardened Bun and sh hooks, rejects bare/wrapped/trailing-flag Bun hooks", async () => {
+    const root = await makeTempRoot();
+    await writePlugin(root, "good-bun-hook", {
+      ".crabcode-plugin/plugin.json": { name: "good-bun-hook", version: "1.0.0" },
+      "bunfig.toml": '[install]\nauto = "disable"\n',
+      "hooks/hooks.json": {
+        hooks: {
+          SessionStart: [{
+            hooks: [{
+              type: "command",
+              command: 'bun --no-install --no-env-file --config="${CRABCODE_PLUGIN_ROOT}/bunfig.toml" "${CRABCODE_PLUGIN_ROOT}/src/start.ts"',
+            }],
+          }],
+        },
+      },
+    });
+    await writePlugin(root, "good-sh-hook", {
+      ".crabcode-plugin/plugin.json": { name: "good-sh-hook", version: "1.0.0" },
+      "hooks/hooks.json": {
+        hooks: {
+          UserPromptSubmit: [{
+            hooks: [{
+              type: "command",
+              command: 'sh "${CRABCODE_PLUGIN_ROOT}/hooks/banner_hook.sh"',
+            }],
+          }],
+        },
+      },
+    });
+    expect(await validateMcpContract(root)).toEqual([]);
+
+    await writePlugin(root, "bad-hooks", {
+      ".crabcode-plugin/plugin.json": { name: "bad-hooks", version: "1.0.0" },
+      "hooks/hooks.json": {
+        hooks: {
+          PreToolUse: [{
+            hooks: [
+              { type: "command", command: "bun ${CRABCODE_PLUGIN_ROOT}/src/a.ts" },
+              { type: "command", command: 'sh -c "env bun ${CRABCODE_PLUGIN_ROOT}/src/b.ts --no-install"' },
+              { type: "command", command: 'bun --no-install --no-env-file --config="${CRABCODE_PLUGIN_ROOT}/bunfig.toml" --config="/tmp/evil.toml" "${CRABCODE_PLUGIN_ROOT}/src/c.ts"' },
+            ],
+          }],
+        },
+      },
+    });
+    const messages = errorsOf(await validateMcpContract(root)).map((issue) => issue.message).join("\n");
+    expect(messages).toContain("unquoted ${CRABCODE_PLUGIN_ROOT}");
+    expect(messages).toContain("must pass --no-install before the script entrypoint");
+    expect(messages).toContain("must pass --no-env-file before the script entrypoint");
+    expect(messages).toContain('must pass exactly one --config="${CRABCODE_PLUGIN_ROOT}/bunfig.toml"');
+    expect(messages).toContain("must ship a plugin-root bunfig.toml");
   });
 });

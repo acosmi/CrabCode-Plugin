@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { OfficeSuiteError } from './common/errors.ts';
 import { createLogger } from './common/logger.ts';
 import * as xlsx from './xlsx/index.ts';
@@ -77,7 +80,17 @@ export async function main(argv: ReadonlyArray<string>): Promise<number> {
   }
 }
 
-if (import.meta.main) {
+function isDirectInvocation(): boolean {
+  if ((import.meta as { main?: boolean }).main) return true;
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]));
+  } catch {
+    return fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+  }
+}
+
+if (isDirectInvocation()) {
   const code = await main(process.argv.slice(2));
   process.exit(code);
 }

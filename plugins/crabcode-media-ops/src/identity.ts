@@ -98,6 +98,16 @@ function normalizeRoles(values: unknown[]): string[] {
     .filter(Boolean))]
 }
 
+function allowedOAuthIssuers(): Set<string> | null {
+  const raw = process.env.MEDIAOPS_OAUTH_ALLOWED_ISSUERS?.trim()
+  if (!raw) return null
+  const issuers = raw
+    .split(',')
+    .map((item) => item.normalize('NFKC').trim())
+    .filter(Boolean)
+  return issuers.length > 0 ? new Set(issuers) : null
+}
+
 function principalFromMcp(context?: ToolRequestContext): TrustedPrincipal | null {
   const auth = context?.authInfo
   if (!auth) return null
@@ -107,9 +117,18 @@ function principalFromMcp(context?: ToolRequestContext): TrustedPrincipal | null
   const extra = auth.extra ?? {}
   const principalId = cleanIdentifier(extra.sub ?? extra.subject, 'authInfo.extra.sub')
   const issuer = cleanIdentifier(extra.iss ?? extra.issuer ?? 'mcp-oauth', 'authInfo issuer')
+  const allowedIssuers = allowedOAuthIssuers()
+  if (allowedIssuers && !allowedIssuers.has(issuer)) {
+    throw new IdentityError('AUTHENTICATION_REQUIRED', `MCP OAuth issuer "${issuer}" is not permitted by MEDIAOPS_OAUTH_ALLOWED_ISSUERS.`)
+  }
   const displayName = typeof extra.name === 'string' && extra.name.trim() ? extra.name.normalize('NFKC').trim() : principalId
   const extraRoles = Array.isArray(extra.roles) ? extra.roles : []
   const roles = normalizeRoles([...(auth.scopes ?? []), ...extraRoles])
+  // Wildcard roles are rejected across all identity modes so no token can
+  // bypass explicit least-privilege role grants (audit F16).
+  if (roles.includes('*') || roles.includes('mediaops:*')) {
+    throw new IdentityError('AUTHENTICATION_REQUIRED', 'Wildcard roles are rejected for MCP OAuth principals; grant explicit mediaops roles instead.')
+  }
   return {
     principalId,
     actorKey: `${issuer}:${principalId}`.slice(0, 300),
@@ -153,10 +172,8 @@ export function resolveTrustedPrincipal(context?: ToolRequestContext): TrustedPr
 
 function hasRole(principal: TrustedPrincipal, role: string): boolean {
   const accepted = new Set([
-    '*',
     role,
     `mediaops:${role}`,
-    'mediaops:*',
   ])
   return principal.roles.some((item) => accepted.has(item))
 }

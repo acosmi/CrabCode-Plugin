@@ -5,12 +5,14 @@
  * because generation-1 hosts execute `.mcp.json` directly and understood neither
  * a connector catalog nor release leases.
  *
- * v2 (2026-09-12, three-repo root-cause remediation, decision D-0(c)) widens the
+ * v2 (2026-09-12, three-repo root-cause remediation, decision D-0(c)) widened the
  * allow list to the two *first-party* servers that ship their own prebuilt
- * artifact inside the plugin and speak stdio to a sibling process: html-video
- * and media-ops. Nothing else changes — the remaining 41 connectors stay paused,
- * remote/SSE transport stays forbidden, and every allowed server must still be
- * fully pinned, install nothing on launch and reference a committed artifact.
+ * artifact inside the plugin and speak stdio to a sibling process. On 2026-12-18
+ * crabcode-html-video was retired and deleted from the repository, leaving
+ * crabcode-media-ops as the sole allowed first-party local stdio sidecar.
+ * Nothing else changes — the remaining 41 connectors stay paused, remote/SSE
+ * transport stays forbidden, and every allowed server must still be fully
+ * pinned, install nothing on launch and reference a committed artifact.
  *
  * media-ops additionally injects its trusted local principal from host
  * `user_config`, so an allowed plugin's `.mcp.json` may only reference
@@ -22,7 +24,6 @@ export const MCP_SAFE_BASELINE_ID = "mcp-safe-baseline-v2-first-party-local";
 
 /** pluginId → the single stdio server name that plugin may publish. */
 export const MCP_ALLOWED_LOCAL_SERVERS: ReadonlyMap<string, string> = new Map([
-  ["crabcode-html-video", "html-video"],
   ["crabcode-media-ops", "mediaops"],
 ]);
 
@@ -31,11 +32,11 @@ export const MCP_ALLOWED_PLUGIN_SET: ReadonlySet<string> = new Set(
 );
 
 /**
- * v1 aliases, kept because scripts and tests still name the html-video sidecar
- * through them. New code should read MCP_ALLOWED_LOCAL_SERVERS.
+ * Legacy single-sidecar aliases, now pointing to the sole remaining first-party
+ * local sidecar. New code should read MCP_ALLOWED_LOCAL_SERVERS.
  */
-export const MCP_ALLOWED_PLUGIN = "crabcode-html-video";
-export const MCP_ALLOWED_SERVER = "html-video";
+export const MCP_ALLOWED_PLUGIN = "crabcode-media-ops";
+export const MCP_ALLOWED_SERVER = "mediaops";
 
 /** Stable user-facing disclosure required on every paused marketplace entry. */
 export const MCP_PAUSED_MARKETPLACE_MARKER =

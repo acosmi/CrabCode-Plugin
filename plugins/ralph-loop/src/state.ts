@@ -1,6 +1,8 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 
 export const STATE_FILE_PATH = ".crabcode/ralph-loop.local.md";
+export const WROKCODE_STATE_FILE_PATH = ".wrokcode/ralph-loop.local.md";
 
 export const DEFAULT_MAX_ITERATIONS = 5;
 export const HARD_MAX_ITERATIONS = 200;
@@ -92,7 +94,11 @@ export function renderStateFile(state: Omit<RalphState, "startedAt"> & { started
 }
 
 export function stateFileAbsPath(cwd: string): string {
-  return path.join(cwd, STATE_FILE_PATH);
+  const primary = path.join(cwd, STATE_FILE_PATH);
+  if (existsSync(primary)) return primary;
+  const secondary = path.join(cwd, WROKCODE_STATE_FILE_PATH);
+  if (existsSync(secondary)) return secondary;
+  return primary;
 }
 
 function stripWrappingQuotes(value: string): string {

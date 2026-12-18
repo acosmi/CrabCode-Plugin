@@ -2,10 +2,10 @@
 
 Parameters scale with model capability. Budget is not the constraint — the
 constraints are diminishing returns (more voters stop helping past a point) and
-the asymmetric noise floor (<model-id> verifiers are individually less reliable, so
+the asymmetric noise floor (fast-tier verifiers are individually less reliable, so
 the right response is width not depth).
 
-## <model-id>
+## Fast / Lightweight Tier (`inherit` on fast models)
 
 Width compensates for per-sample noise. Scaffolding is where the leverage is.
 
@@ -14,16 +14,16 @@ Width compensates for per-sample noise. Scaffolding is where the leverage is.
 - **Vote budget**: 7 verifiers, need 5-confirm / 3-refute (pigeonhole exit: stop
   when outcome decided)
 - **Abstain threshold**: 3 consecutive revise cycles fail
-- **Pattern sweep**: all 12 patterns — <model-id> can follow a checklist, the
+- **Pattern sweep**: all 12 patterns — fast-tier models can follow a checklist, the
   patterns are the scaffold
-- **Presentation pass**: yes, 3 drafts, comparator picks cleanest. <model-id>'s raw
+- **Presentation pass**: yes, 3 drafts, comparator picks cleanest. Fast-tier raw
   output is rougher, so this matters MORE not less.
 - **Rationale**: The skill's value is highest where the base model is weakest.
-  Give <model-id> the full harness. The 3-refute threshold (higher than <model-id>'s 2)
-  accounts for <model-id> verifiers being individually noisier — don't let 2 confused
-  <model-id> kill a correct proof.
+  Give the fast tier the full harness. The 3-refute threshold (higher than the
+  balanced tier's 2) accounts for fast-tier verifiers being individually noisier —
+  don't let 2 confused fast-tier verifiers kill a correct proof.
 
-## <model-id>
+## Balanced Tier (`planmode` / standard models)
 
 Balanced.
 
@@ -34,7 +34,7 @@ Balanced.
 - **Presentation pass**: 2 drafts, comparator picks cleaner
 - **Rationale**: 4-of-5 tolerates one flake. 2 dissents is signal.
 
-## <model-id>
+## Deep Reasoning Tier (`best`)
 
 Depth. Each sample is strong, so invest in making the adversarial pass harder.
 
@@ -48,7 +48,7 @@ Depth. Each sample is strong, so invest in making the adversarial pass harder.
 - **Presentation pass**: 3 drafts with different instructions ("most elegant,"
   "most elementary," "shortest"), comparator picks the best. Strong models can
   genuinely produce different _styles_ of proof.
-- **Rationale**: <model-id> can execute the deep patterns (#19 base-vs-derived, #22
+- **Rationale**: The `best` tier can execute the deep patterns (#19 base-vs-derived, #22
   mean-first) that need real mathematical judgment. The 12 dedicated pattern
   passes are where the model's capability is best spent — it's the difference
   between "be skeptical" and "check THIS specific thing."
@@ -61,6 +61,6 @@ information regardless of how they land. Launching them anyway is pure latency.
 
 ## Identifying the tier
 
-If the orchestrating session doesn't know which model it is, default to <model-id>
-configuration. A reasonable heuristic: ask the model to self-identify in its
-first response and match against `<model-id>`/`<model-id>`/`<model-id>` in the output.
+If the orchestrating session doesn't know which model tier it is running on,
+default to the balanced (`planmode`) configuration. Select between `inherit`,
+`planmode`, and `best` according to the active CrabCode session capability tier.

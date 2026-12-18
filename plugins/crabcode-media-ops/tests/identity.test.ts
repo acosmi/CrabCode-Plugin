@@ -67,6 +67,40 @@ describe('trusted MCP/host identity binding', () => {
     expect(() => authorizeToolCall('mediaops.publish.package', { packagedBy: 'spoofed' }, oauthContext(['author']))).toThrow('lacks required role publisher')
   })
 
+  test('rejects wildcard roles (* and mediaops:*) for MCP OAuth subjects', () => {
+    for (const badRoles of [['*'], ['mediaops:*'], ['author', '*'], ['mediaops:author', 'mediaops:*']]) {
+      try {
+        authorizeToolCall('mediaops.content.save', { savedBy: 'spoofed' }, oauthContext(badRoles))
+        throw new Error(`expected wildcard roles ${badRoles.join(',')} to be rejected`)
+      } catch (error) {
+        expect(error).toBeInstanceOf(IdentityError)
+        expect((error as IdentityError).code).toBe('AUTHENTICATION_REQUIRED')
+        expect((error as IdentityError).message).toContain('Wildcard')
+      }
+    }
+  })
+
+  test('enforces MEDIAOPS_OAUTH_ALLOWED_ISSUERS when configured', () => {
+    const previous = process.env.MEDIAOPS_OAUTH_ALLOWED_ISSUERS
+    process.env.MEDIAOPS_OAUTH_ALLOWED_ISSUERS = 'https://trusted.example,https://identity.example'
+    try {
+      const allowed = authorizeToolCall('mediaops.content.save', { savedBy: 'spoofed' }, oauthContext(['author']))
+      expect(allowed.principal?.issuer).toBe('https://identity.example')
+
+      const untrusted = {
+        authInfo: {
+          scopes: ['author'],
+          expiresAt: Math.floor(Date.now() / 1000) + 300,
+          extra: { sub: 'reviewer-42', iss: 'https://untrusted.example', name: '未受信任签发方' },
+        },
+      }
+      expect(() => authorizeToolCall('mediaops.content.save', { savedBy: 'spoofed' }, untrusted)).toThrow(IdentityError)
+    } finally {
+      if (previous === undefined) delete process.env.MEDIAOPS_OAUTH_ALLOWED_ISSUERS
+      else process.env.MEDIAOPS_OAUTH_ALLOWED_ISSUERS = previous
+    }
+  })
+
   test('serviceImport is rejected outside local-editorial mode', () => {
     try {
       authorizeToolCall('mediaops.content.save', { serviceImport: true, stage: 'intake' }, oauthContext(['author']))

@@ -4,6 +4,7 @@ import { extractFrontmatter } from "./frontmatter.ts";
 import type { Condition, Rule } from "./types.ts";
 
 export const RULES_DIR = ".crabcode";
+export const WROKCODE_RULES_DIR = ".wrokcode";
 export const RULES_FILE_PREFIX = "hookify.";
 export const RULES_FILE_SUFFIX = ".local.md";
 
@@ -16,15 +17,22 @@ export function isRuleFile(name: string): boolean {
 }
 
 export function listRuleFiles(cwd: string): string[] {
-  const dir = rulesDir(cwd);
-  try {
-    return readdirSync(dir)
-      .filter(isRuleFile)
-      .map((name) => path.join(dir, name))
-      .sort();
-  } catch {
-    return [];
+  const seenNames = new Set<string>();
+  const results: string[] = [];
+  for (const dirName of [RULES_DIR, WROKCODE_RULES_DIR]) {
+    const dir = path.join(cwd, dirName);
+    try {
+      const names = readdirSync(dir).filter(isRuleFile).sort();
+      for (const name of names) {
+        if (seenNames.has(name)) continue;
+        seenNames.add(name);
+        results.push(path.join(dir, name));
+      }
+    } catch {
+      // Directory absent or unreadable; continue to next candidate.
+    }
   }
+  return results;
 }
 
 export function ruleFromContent(content: string): Rule | null {

@@ -179,4 +179,26 @@ describe("policy checks", () => {
   test("analyzer sources stay read-only", async () => {
     expect(await assertAnalyzerSourcesReadOnly(root)).toEqual([]);
   });
+
+  test("paused MCP recommendations explicitly disclose 【连接暂停】 status (F18)", async () => {
+    const report = await analyzeProject({ cwd: fixture("ts-vite") });
+    const browserRec = report.recommendations.find((item) => item.id === "mcp-browser-automation");
+    expect(browserRec).toBeDefined();
+    expect(browserRec?.install).toContain("【连接暂停】");
+    expect(browserRec?.caveats?.some((c) => c.includes("【连接暂停】"))).toBe(true);
+  });
+
+  test("brand guard direct single-file scan catches prohibited terms inside dist/ bundles (F19)", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "crabcode-brand-dist-file-"));
+    const token = ["c", "la", "ude"].join("");
+    const distFile = path.join(tempRoot, "plugins", "demo", "dist", "bundle.js");
+    await mkdir(path.dirname(distFile), { recursive: true });
+    await writeFile(distFile, `console.log("${token}");\n`, "utf8");
+
+    // Directory scan ignores dist/** by default, but explicit single-file scan MUST NOT silently skip it.
+    expect(await scanPath(tempRoot)).toEqual([]);
+    const singleHits = await scanPath(distFile);
+    expect(singleHits).toHaveLength(1);
+    expect(singleHits[0]?.term).toBe(token);
+  });
 });

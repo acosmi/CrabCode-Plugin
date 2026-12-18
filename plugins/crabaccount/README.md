@@ -10,10 +10,11 @@ CrabAccount 是面向 CrabCode 的个人记账工作流插件。它连接用户�
 ## 安全边界
 
 - 密码不得粘贴到 CrabCode 对话，也不得作为命令参数。首次登录必须由用户在自己的终端运行隐藏输入命令。
-- Token 仅保存在 CrabCode 分配的插件数据目录，权限为 `0600`；配置和恢复 journal 同样最小化保存。
+- Token 以明文 JSON 保存在 CrabCode 分配的插件数据目录 `token.json`，权限为 `0600`（不提供操作系统钥匙串加密）；配置和恢复 journal 同样最小化保存，请注意本机磁盘权限与备份隔离。
 - 所有账务写入先生成预览和 SHA-256 digest；只有用户确认后，带匹配 digest 的 `--apply` 才会提交。
 - 批量导入不是服务端原子事务。每行区分 `success`、`confirmed_failed` 和 `commit_unknown`；结果未知时禁止盲目重试。
-- 默认只允许 HTTPS。HTTP 仅自动允许 localhost、`127.0.0.0/8` 和 `::1`。
+- 默认只允许 HTTPS。HTTP 仅自动允许 localhost、`127.0.0.0/8` 和 `::1`；**严禁在非回环网络或公网环境下开启明文 HTTP 覆盖开关**（否则上游旧登录协议的无盐 MD5 摘要与 Bearer Token 将暴露于传输链路）。
+- 上游兼容账本服务（EasyAccounts 2.7.x 系列）的旧登录协议要求提交无盐 MD5 密码摘要，这仅是上游协议兼容变换，并非现代口令哈希或安全存储；因此必须强制全程使用 HTTPS（建议搭配独立高熵密码，且不复用其他站点密码）。
 - 不支持删除流水或主数据，也不创建账户、分类和动作。
 
 ## 首次配置
@@ -28,8 +29,9 @@ bash "<插件绝对目录>/scripts/crabaccount.sh" --data-dir "<插件数据绝�
 
 `auth login` 从 `/dev/tty` 隐藏读取密码。旧服务要求的 MD5 只是协议兼容变换，不是密码加密或安全存储；HTTPS 仍是必要条件。
 
-## 运行环境
+## 运行环境（仅支持 POSIX：macOS / Linux / WSL）
 
+- 本插件脚本基于 POSIX Shell 与 `/dev/tty` 隐藏读取实现，**不支持原生 Windows 命令行**（Windows 用户请在 WSL 下使用）。
 - Bash 3.2+
 - curl
 - jq

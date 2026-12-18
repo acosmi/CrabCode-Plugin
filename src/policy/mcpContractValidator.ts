@@ -8,12 +8,13 @@ import {
 } from "./mcpSafeBaseline.ts";
 
 /**
- * Repo-wide MCP executable contract checks.
+ * Repo-wide MCP and Hook executable contract checks.
  *
  * The baseline is deliberately small: generation-1 hosts execute `.mcp.json`
- * directly, so only the fully bundled first-party local sidecars in
- * MCP_ALLOWED_LOCAL_SERVERS may ship until host-side connector profiles and
- * release gates exist.
+ * and `hooks/hooks.json` directly, so only the fully bundled first-party local
+ * sidecars in MCP_ALLOWED_LOCAL_SERVERS may ship, and every Bun invocation
+ * (sidecars and hooks alike) must explicitly disable runtime auto-install and
+ * isolate config/env loading.
  */
 
 export type McpContractIssue = {
@@ -29,6 +30,57 @@ type ServerDefinition = {
   type?: unknown;
   env?: unknown;
 };
+
+type ShellToken = {
+  value: string;
+  quoted: boolean;
+  quoteChar: '"' | "'" | null;
+  raw: string;
+};
+
+const PACKAGE_MANAGER_BINARIES = new Set(["bun", "npm", "pnpm", "yarn"]);
+const PACKAGE_INSTALL_SUBCOMMANDS = new Set(["install", "i", "ci", "add"]);
+const EPHEMERAL_RUNNERS = new Set(["npx", "uvx", "bunx"]);
+const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+
+const BUN_VALUE_FLAGS = new Set([
+  "--cwd",
+  "--config",
+  "-c",
+  "--preload",
+  "-r",
+  "--env-file",
+  "--conditions",
+  "--tsconfig-override",
+  "--define",
+  "-d",
+  "--loader",
+  "--port",
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
+]);
+
+const BUN_FORBIDDEN_FLAGS = new Set([
+  "--preload",
+  "-r",
+  "--env-file",
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
+]);
+
+function binaryName(token: string): string {
+  const normalized = token.replace(/\\/gu, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
+  return base.endsWith(".exe") ? base.slice(0, -4) : base;
+}
+
+function isBunBinary(token: string): boolean {
+  return binaryName(token) === "bun";
+}
 
 function parseServers(parsed: unknown): Record<string, ServerDefinition> | null {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -63,6 +115,196 @@ function serverArgStrings(definition: ServerDefinition): string[] {
 }
 
 /**
+ * Split a POSIX shell command string into compound segments (`&&`, `||`, `;`, `|`, `\n`),
+ * preserving whether each token was quoted.
+ */
+function splitShellSegments(command: string): ShellToken[][] {
+  const segments: ShellToken[][] = [];
+  let currentSegment: ShellToken[] = [];
+  let currentValue = "";
+  let currentRaw = "";
+  let inQuote: '"' | "'" | null = null;
+  let tokenQuoted = false;
+  let tokenQuoteChar: '"' | "'" | null = null;
+  let hasToken = false;
+
+  const flushToken = () => {
+    if (!hasToken) return;
+    currentSegment.push({
+      value: currentValue,
+      quoted: tokenQuoted,
+      quoteChar: tokenQuoteChar,
+      raw: currentRaw,
+    });
+    currentValue = "";
+    currentRaw = "";
+    tokenQuoted = false;
+    tokenQuoteChar = null;
+    hasToken = false;
+  };
+
+  const flushSegment = () => {
+    flushToken();
+    if (currentSegment.length > 0) {
+      segments.push(currentSegment);
+      currentSegment = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    const next = command[i + 1];
+
+    if (inQuote) {
+      if (ch === "\\" && inQuote === '"' && next !== undefined) {
+        currentValue += next;
+        currentRaw += ch + next;
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) {
+        currentRaw += ch;
+        inQuote = null;
+        continue;
+      }
+      currentValue += ch;
+      currentRaw += ch;
+      continue;
+    }
+
+    if (ch === "\\" && next !== undefined) {
+      hasToken = true;
+      currentValue += next;
+      currentRaw += ch + next;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      hasToken = true;
+      inQuote = ch;
+      tokenQuoted = true;
+      if (tokenQuoteChar === null) tokenQuoteChar = ch;
+      currentRaw += ch;
+      continue;
+    }
+
+    if (/\s/u.test(ch)) {
+      if (ch === "\n") flushSegment();
+      else flushToken();
+      continue;
+    }
+
+    if (ch === ";" || ch === "|") {
+      flushSegment();
+      if (ch === "|" && next === "|") i += 1;
+      continue;
+    }
+    if (ch === "&" && next === "&") {
+      flushSegment();
+      i += 1;
+      continue;
+    }
+
+    hasToken = true;
+    currentValue += ch;
+    currentRaw += ch;
+  }
+
+  flushSegment();
+  return segments;
+}
+
+/**
+ * Unwrap leading `env [VAR=val ...]`, `exec`, and `sh -c "..."` wrappers so
+ * hidden Bun or installer calls cannot bypass command inspection.
+ */
+function expandCommandSegments(tokens: ShellToken[], depth = 0): ShellToken[][] {
+  if (tokens.length === 0 || depth > 4) return [];
+
+  // Strip leading inline VAR=val assignments and `env` / `exec` wrappers.
+  let idx = 0;
+  while (idx < tokens.length) {
+    const word = tokens[idx]!.value;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      idx += 1;
+      continue;
+    }
+    const bin = binaryName(word);
+    if (bin === "env") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const nextWord = tokens[idx]!.value;
+        if (nextWord === "--") {
+          idx += 1;
+          break;
+        }
+        if (nextWord.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(nextWord)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (bin === "exec") {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  const trimmed = tokens.slice(idx);
+  if (trimmed.length === 0) return [];
+
+  const bin = binaryName(trimmed[0]!.value);
+  if (SHELL_WRAPPERS.has(bin)) {
+    for (let i = 1; i < trimmed.length - 1; i += 1) {
+      const arg = trimmed[i]!.value;
+      if (arg === "-c" || arg === "-lc" || arg === "-ec") {
+        const nested = splitShellSegments(trimmed[i + 1]!.value);
+        return [
+          trimmed,
+          ...nested.flatMap((seg) => expandCommandSegments(seg, depth + 1)),
+        ];
+      }
+    }
+  }
+
+  return [trimmed];
+}
+
+function hasPackageInstallerAction(parts: string[]): boolean {
+  const segments = splitShellSegments(parts.join(" "));
+  for (const segment of segments) {
+    for (const expanded of expandCommandSegments(segment)) {
+      if (expanded.length === 0) continue;
+      const bin = binaryName(expanded[0]!.value);
+      if (EPHEMERAL_RUNNERS.has(bin)) return true;
+
+      if (PACKAGE_MANAGER_BINARIES.has(bin)) {
+        // Find the first non-flag positional subcommand token.
+        let i = 1;
+        while (i < expanded.length) {
+          const tok = expanded[i]!.value;
+          if (tok === "--") break;
+          if (tok.startsWith("-")) {
+            if (BUN_VALUE_FLAGS.has(tok)) i += 2;
+            else i += 1;
+            continue;
+          }
+          const sub = tok.toLowerCase();
+          if (PACKAGE_INSTALL_SUBCOMMANDS.has(sub)) return true;
+          if ((bin === "yarn" || bin === "pnpm") && sub === "dlx") return true;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * `${user_config.KEY}` references the host substitutes from the value the user
  * supplied for `plugin.json.userConfig[KEY]`. Substitution throws when the value
  * is missing and the host never writes the declared `default`, so an allowed
@@ -89,12 +331,276 @@ function hasFloatingVersion(parts: string[]): boolean {
   const joined = parts.join(" ");
   if (joined.includes("@latest")) return true;
   if (joined.includes("git+") && !/#[0-9a-f]{7,40}/.test(joined)) return true;
-  // npx/uvx launching a scoped package without a version downloads whatever is newest.
-  if (/\b(?:npx|uvx)\b/.test(joined)) {
+  // npx/uvx/bunx/dlx launching a package without a pinned version downloads whatever is newest.
+  if (/\b(?:npx|uvx|bunx)\b|\b(?:yarn|pnpm)\s+dlx\b/u.test(joined)) {
     const scopedPackages = parts.filter((part) => part.startsWith("@") && part.includes("/"));
     if (scopedPackages.some((name) => !name.includes("@", 1))) return true;
+    // Also detect unscoped package names passed to ephemeral runners without @version.
+    const segments = splitShellSegments(joined).flatMap((seg) => expandCommandSegments(seg));
+    for (const seg of segments) {
+      if (seg.length === 0) continue;
+      const bin = binaryName(seg[0]!.value);
+      let start = -1;
+      if (EPHEMERAL_RUNNERS.has(bin)) start = 1;
+      else if ((bin === "yarn" || bin === "pnpm") && seg[1]?.value.toLowerCase() === "dlx") start = 2;
+      if (start < 0) continue;
+      for (let i = start; i < seg.length; i += 1) {
+        const tok = seg[i]!.value;
+        if (tok === "--") break;
+        if (tok.startsWith("-")) continue;
+        if (tok.startsWith("@") ? !tok.includes("@", 1) : !tok.includes("@")) return true;
+        break;
+      }
+    }
   }
   return false;
+}
+
+type BunInvocationAudit = {
+  hasNoInstall: boolean;
+  hasNoEnvFile: boolean;
+  configValues: string[];
+  forbiddenFlags: string[];
+  entrypoint: ShellToken | null;
+  subcommand: string | null;
+};
+
+function parseBunInvocation(tokens: ShellToken[]): BunInvocationAudit {
+  let hasNoInstall = false;
+  let hasNoEnvFile = false;
+  const configValues: string[] = [];
+  const forbiddenFlags: string[] = [];
+  let entrypoint: ShellToken | null = null;
+  let subcommand: string | null = null;
+
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    const value = tok.value;
+
+    // Flags appearing after `--` or after the positional script entrypoint are
+    // passed to the script, NOT to the Bun runtime.
+    if (value === "--") {
+      entrypoint = tokens[i + 1] ?? null;
+      break;
+    }
+
+    if (value.startsWith("-")) {
+      const eq = value.indexOf("=");
+      const flagName = eq >= 0 ? value.slice(0, eq) : value;
+      const inlineVal = eq >= 0 ? value.slice(eq + 1) : null;
+
+      if (flagName === "--no-install") {
+        hasNoInstall = true;
+        continue;
+      }
+      if (flagName === "--no-env-file") {
+        hasNoEnvFile = true;
+        continue;
+      }
+      if (flagName === "--config" || flagName === "-c") {
+        const cfg = inlineVal !== null ? inlineVal : tokens[i + 1]?.value ?? "";
+        configValues.push(cfg);
+        if (inlineVal === null) i += 1;
+        continue;
+      }
+      if (BUN_FORBIDDEN_FLAGS.has(flagName)) {
+        forbiddenFlags.push(flagName);
+        if (inlineVal === null && BUN_VALUE_FLAGS.has(flagName)) i += 1;
+        continue;
+      }
+      if (inlineVal === null && BUN_VALUE_FLAGS.has(flagName)) {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (value === "run" && entrypoint === null) {
+      subcommand = "run";
+      continue;
+    }
+
+    entrypoint = tok;
+    break;
+  }
+
+  return { hasNoInstall, hasNoEnvFile, configValues, forbiddenFlags, entrypoint, subcommand };
+}
+
+async function checkPluginBunfig(
+  pluginRoot: string,
+  relativePath: string,
+  forbidPreload: boolean,
+): Promise<McpContractIssue[]> {
+  const issues: McpContractIssue[] = [];
+  const bunfigPath = path.join(pluginRoot, "bunfig.toml");
+  if (!existsSync(bunfigPath)) {
+    issues.push({
+      severity: "error",
+      path: relativePath,
+      message: "Bun-launched plugin must ship a plugin-root bunfig.toml with [install] auto = \"disable\"",
+    });
+    return issues;
+  }
+  let text: string;
+  try {
+    text = await readFile(bunfigPath, "utf8");
+  } catch (error) {
+    issues.push({
+      severity: "error",
+      path: relativePath,
+      message: `unreadable plugin-root bunfig.toml: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    return issues;
+  }
+  const hasInstallSection = /^\s*\[install\]\s*(?:#.*)?$/mu.test(text);
+  const hasAutoDisable = /^\s*auto\s*=\s*["']disable["']\s*(?:#.*)?$/mu.test(text);
+  if (!hasInstallSection || !hasAutoDisable) {
+    issues.push({
+      severity: "error",
+      path: relativePath,
+      message: "plugin-root bunfig.toml must declare [install] with auto = \"disable\"",
+    });
+  }
+  if (forbidPreload && /^\s*preload\s*=/mu.test(text)) {
+    issues.push({
+      severity: "error",
+      path: relativePath,
+      message: "plugin-root bunfig.toml must not declare preload entries",
+    });
+  }
+  return issues;
+}
+
+function collectHookCommands(parsed: unknown): string[] {
+  const commands: string[] = [];
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return commands;
+  const hooksMap = (parsed as { hooks?: unknown }).hooks;
+  if (!hooksMap || typeof hooksMap !== "object" || Array.isArray(hooksMap)) return commands;
+  for (const entries of Object.values(hooksMap as Record<string, unknown>)) {
+    if (!Array.isArray(entries)) continue;
+    for (const group of entries) {
+      if (!group || typeof group !== "object") continue;
+      const inner = (group as { hooks?: unknown }).hooks;
+      if (!Array.isArray(inner)) continue;
+      for (const hook of inner) {
+        if (!hook || typeof hook !== "object") continue;
+        const cmd = (hook as { type?: unknown; command?: unknown }).command;
+        if (typeof cmd === "string" && cmd.trim().length > 0) commands.push(cmd);
+      }
+    }
+  }
+  return commands;
+}
+
+async function validateHookContracts(
+  root: string,
+  pluginsRoot: string,
+  entries: string[],
+  issues: McpContractIssue[],
+): Promise<void> {
+  for (const pluginName of entries) {
+    const pluginRoot = path.join(pluginsRoot, pluginName);
+    const hooksPath = path.join(pluginRoot, "hooks", "hooks.json");
+    if (!existsSync(hooksPath)) continue;
+    const relativeHooks = path.relative(root, hooksPath);
+    const parsed = await readJson(hooksPath);
+    if (parsed === null) {
+      issues.push({
+        severity: "error",
+        path: relativeHooks,
+        message: "invalid hooks/hooks.json: expected valid JSON",
+      });
+      continue;
+    }
+
+    const commands = collectHookCommands(parsed);
+    let pluginRequiresBunfig = false;
+
+    for (const command of commands) {
+      const rawSegments = splitShellSegments(command);
+      const expandedSegments = rawSegments.flatMap((seg) => expandCommandSegments(seg));
+
+      if (hasPackageInstallerAction([command])) {
+        issues.push({
+          severity: "error",
+          path: relativeHooks,
+          message: `hook command installs dependencies on execution: ${command}`,
+        });
+      }
+      if (hasFloatingVersion(rawSegments.flat().map((tok) => tok.value))) {
+        issues.push({
+          severity: "error",
+          path: relativeHooks,
+          message: `hook command references a floating version: ${command}`,
+        });
+      }
+
+      // Every shell token referencing ${CRABCODE_PLUGIN_ROOT} must be double-quoted
+      // so spaces in plugin install paths do not word-split.
+      for (const seg of rawSegments) {
+        for (const tok of seg) {
+          if (tok.value.includes("${CRABCODE_PLUGIN_ROOT}")) {
+            const hasDoubleQuotedPlaceholder = tok.raw.includes('"${CRABCODE_PLUGIN_ROOT}') || tok.quoteChar === '"';
+            if (!hasDoubleQuotedPlaceholder) {
+              issues.push({
+                severity: "error",
+                path: relativeHooks,
+                message: `hook command references unquoted \${CRABCODE_PLUGIN_ROOT} (breaks on paths with spaces): ${command}`,
+              });
+            }
+          }
+        }
+      }
+
+      for (const seg of expandedSegments) {
+        if (seg.length === 0) continue;
+        if (!isBunBinary(seg[0]!.value)) continue;
+
+        pluginRequiresBunfig = true;
+        const audit = parseBunInvocation(seg);
+        if (!audit.hasNoInstall) {
+          issues.push({
+            severity: "error",
+            path: relativeHooks,
+            message: `Bun hook command must pass --no-install before the script entrypoint: ${command}`,
+          });
+        }
+        if (!audit.hasNoEnvFile) {
+          issues.push({
+            severity: "error",
+            path: relativeHooks,
+            message: `Bun hook command must pass --no-env-file before the script entrypoint: ${command}`,
+          });
+        }
+        const expectedConfig = "${CRABCODE_PLUGIN_ROOT}/bunfig.toml";
+        if (audit.configValues.length !== 1 || audit.configValues[0] !== expectedConfig) {
+          issues.push({
+            severity: "error",
+            path: relativeHooks,
+            message: `Bun hook command must pass exactly one --config="${expectedConfig}" before the script entrypoint (prevents workspace bunfig.toml preload RCE): ${command}`,
+          });
+        }
+        if (audit.forbiddenFlags.length > 0) {
+          issues.push({
+            severity: "error",
+            path: relativeHooks,
+            message: `Bun hook command uses forbidden runtime flag(s) [${audit.forbiddenFlags.join(", ")}]: ${command}`,
+          });
+        }
+        if (!audit.entrypoint || !audit.entrypoint.value.startsWith("${CRABCODE_PLUGIN_ROOT}/")) {
+          issues.push({
+            severity: "error",
+            path: relativeHooks,
+            message: `Bun hook command must execute a script inside \${CRABCODE_PLUGIN_ROOT}/: ${command}`,
+          });
+        }
+      }
+    }
+
+    if (pluginRequiresBunfig) {
+      issues.push(...(await checkPluginBunfig(pluginRoot, relativeHooks, true)));
+    }
+  }
 }
 
 export async function validateMcpContract(root: string): Promise<McpContractIssue[]> {
@@ -121,17 +627,7 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
     }
   }
 
-  // A plugin states its version in up to three places, and a batch bump that
-  // updates the manifest and the marketplace entry but forgets package.json
-  // leaves the plugin describing two different versions of itself. This ran
-  // inside the .mcp.json loop under `requiredMcpServers.length > 0`, which is
-  // two plugins out of ~76 — so the identical defect elsewhere passed silently
-  // until one of those plugins declared a required server. It is a per-plugin
-  // rule, so it runs per plugin.
-  //
-  // Each comparison is skipped when a side is absent rather than reported: most
-  // plugins ship no package.json, and a staged-not-active plugin is deliberately
-  // missing from the active marketplace.
+  // Per-plugin version consistency & MCP safe-baseline checks.
   for (const pluginName of entries) {
     const pluginRoot = path.join(pluginsRoot, pluginName);
     const manifestPath = existsSync(path.join(pluginRoot, ".crabcode-plugin", "plugin.json"))
@@ -239,7 +735,9 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
 
     const packageJson = await readJson(path.join(pluginRoot, "package.json")) as { version?: unknown; scripts?: Record<string, unknown> } | null;
     const startScript = typeof packageJson?.scripts?.start === "string" ? packageJson.scripts.start : "";
-    const startInstalls = /\b(?:bun|npm|pnpm|yarn)\s+install\b/.test(startScript);
+    const startInstalls = startScript.length > 0 && hasPackageInstallerAction([startScript]);
+
+    let mcpRequiresBunfig = false;
 
     for (const [serverName, definition] of Object.entries(servers)) {
       const parts = serverArgStrings(definition);
@@ -266,9 +764,33 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
       }
 
       const runsStartScript = joined.includes(" start") || (Array.isArray(definition.args) && (definition.args as unknown[]).includes("start"));
-      const installsOnLaunch = /\binstall\b/.test(joined) || (runsStartScript && startInstalls);
+      const installsOnLaunch = hasPackageInstallerAction(parts) || (runsStartScript && startInstalls);
       if (installsOnLaunch) {
         issues.push({ severity: "error", path: relativeMcp, message: `${isRequired ? "required " : ""}server "${serverName}" installs dependencies on launch; ship a prebuilt artifact instead` });
+      }
+
+      if (parts.length > 0) {
+        const rawTokens: ShellToken[] = parts.map((value) => ({ value, quoted: false, quoteChar: null, raw: value }));
+        const expandedSegments = expandCommandSegments(rawTokens);
+        for (const expanded of expandedSegments) {
+          if (expanded.length === 0 || !isBunBinary(expanded[0]!.value)) continue;
+          mcpRequiresBunfig = true;
+          const audit = parseBunInvocation(expanded);
+          if (!audit.hasNoInstall) {
+            issues.push({
+              severity: "error",
+              path: relativeMcp,
+              message: `Bun stdio server "${serverName}" must pass --no-install before the script entrypoint to disable runtime auto-install`,
+            });
+          }
+          if (audit.forbiddenFlags.length > 0) {
+            issues.push({
+              severity: "error",
+              path: relativeMcp,
+              message: `Bun stdio server "${serverName}" uses forbidden runtime flag(s) [${audit.forbiddenFlags.join(", ")}]`,
+            });
+          }
+        }
       }
 
       if (isRequired) {
@@ -286,7 +808,12 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
       }
     }
 
+    if (mcpRequiresBunfig) {
+      issues.push(...(await checkPluginBunfig(pluginRoot, relativeMcp, true)));
+    }
   }
+
+  await validateHookContracts(root, pluginsRoot, entries, issues);
 
   return issues;
 }

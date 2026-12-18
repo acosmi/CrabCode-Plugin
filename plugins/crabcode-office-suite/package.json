@@ -1,15 +1,17 @@
 {
   "name": "@crabcode/office-suite",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "TypeScript runtime helpers for the CrabCode office suite plugin.",
   "license": "Apache-2.0",
   "type": "module",
+  "packageManager": "bun@1.3.11",
   "bin": {
     "crabcode-office": "./dist/cli.js"
   },
   "scripts": {
     "build": "bun build src/cli.ts --outdir dist --target node --format esm --banner '#!/usr/bin/env node'",
+    "check:distribution": "bun scripts/check-distribution.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

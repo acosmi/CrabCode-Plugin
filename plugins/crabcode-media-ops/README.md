@@ -1,8 +1,15 @@
-# crabcode-media-ops 0.4.5
+# crabcode-media-ops 0.4.6
 
-> **本机执行配置状态（2026-09-12，三仓根因修复裁决 D-0(c)）**：本版本随包发布 `.mcp.json`，`requiredMcpServers: ["mediaops"]`，宿主安装后自动激活本机 stdio sidecar。安装后需在插件设置里填写“本机编辑者 ID / 显示名”，宿主经 `user_config` 注入 `local-editorial` 低保证主体；未填写时宿主显示“需要配置”，写入工具仍以 `AUTHENTICATION_REQUIRED` 安全失败。
+> **本机执行配置状态（2026-09-12，三仓根因修复裁决 D-0(c)）**：本版本随包发布 `.mcp.json` 与只读 `bunfig.toml`（`[install] auto = "disable"`），`requiredMcpServers: ["mediaops"]`，宿主安装后以 `bun --no-install --no-env-file` 自动激活本机 stdio sidecar，冷启动零拉包。安装后需在插件设置里填写“本机编辑者 ID / 显示名”，宿主经 `user_config` 注入 `local-editorial` 低保证主体；未填写时宿主显示“需要配置”，写入工具仍以 `AUTHENTICATION_REQUIRED` 安全失败。
 
 可审计的新媒体运营插件：参考材料防火墙、联网可信来源研究、独立原创风险复核、创作者风格管理、精排白底 HTML 交付、可信身份约束的审批，以及冻结发布包。
+
+## 0.4.6 变更（离线零拉包加固 + QA 真实诊断 + 工具注解 + OAuth 边界收敛）
+
+- **离线冷启动零拉包**：`.mcp.json`、`package.json` `scripts.start` 与验收脚本显式加 `--no-install`，并随包提供只读 `bunfig.toml`（`[install] auto = "disable"`）；`check:distribution` 使用隔离空 `BUN_INSTALL_CACHE_DIR` 实测 `initialize → tools/list → mediaops.capabilities → mediaops.doctor`（断言 0 拉包、0 非 JSON stdout、39 工具全量注解与 `DEPENDENCY_NOT_READY`）。
+- **重度 QA 依赖真实探测与安全持久化路径**：`mediaops.doctor` 与 `delivery.verify` 统一校验 `@playwright/test@1.61.1`、`@axe-core/playwright@4.12.1`、`vnu-jar@26.7.15` 精确版本、`Java >= 17` 与捆绑 `Chromium 149.0.7827.55` 存在性及版本；支持从 `MEDIAOPS_QA_RUNTIME_DIR` 或持久化的 `${CRABCODE_PLUGIN_DATA}/qa-runtime`（严禁从临时回退目录加载，且校验非符号链接、属主与不可组/他写权限）加载，版本核对先于 `import` 与 `java -jar` 执行。
+- **全部 39 工具补齐 MCP `annotations`**：按只读/写入、幂等性与外网访问边界精确声明 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。
+- **OAuth 角色与签发方边界收敛**：`mcp_oauth` 同样彻底拒绝 `*` / `mediaops:*` 通配角色，并新增可选 `MEDIAOPS_OAUTH_ALLOWED_ISSUERS` 签发方白名单。
 
 ## 0.4.5 变更（未批准草稿导出 + 出站安全单点 + 热点稳定 ID）
 
@@ -100,7 +107,7 @@ reference.register
 
 0.4.1 历史 `.mcp.json` 只配置数据目录，不伪造 principal；0.4.3 安全基线移除了该执行配置；0.4.4 以 `local-editorial` + 宿主 `user_config` 注入主体的形式恢复它——主体 ID 与显示名由用户在插件设置中填写，插件自身不做任何认证，缺少注入时变更操作仍以 `AUTHENTICATION_REQUIRED` 安全失败。host-principal 仍是宿主未来的接线项。请求人与批准人、作者与独立核查人等隔离比较的是可信 `issuer:principalId`；一个 host principal 即使拥有多个角色，也不能充当需要不同人的两端。正式多人审批应使用能为每位用户注入不同 subject 的 MCP OAuth 或等价宿主认证。
 
-角色按职责最小授权：`author`、`reference_curator`、`researcher`、`fact_checker`、`originality_scanner`、`originality_reviewer`、`editorial_reviewer`、`renderer`、`delivery_reviewer`、`profile_editor`、`profile_approver`、`approval_requester`、`approver`、`publisher`。服务端也识别 `mediaops:<role>`、`mediaops:*` 和 `*`，但多人生产环境不应以通配角色代替职责隔离。
+角色按职责最小授权：`author`、`reference_curator`、`researcher`、`fact_checker`、`originality_scanner`、`originality_reviewer`、`editorial_reviewer`、`renderer`、`delivery_reviewer`、`profile_editor`、`profile_approver`、`approval_requester`、`approver`、`publisher`。服务端识别 `<role>` 与 `mediaops:<role>`，并在所有身份模式（含 `mcp_oauth`、`host-principal`、`local-editorial`）下均拒绝 `*` 与 `mediaops:*` 通配角色；如需在 `mcp_oauth` 模式下进一步限制签发方，可配置逗号分隔的 `MEDIAOPS_OAUTH_ALLOWED_ISSUERS`。
 
 ## 来源与陈述台账输入
 
@@ -190,7 +197,7 @@ reference.register
 
 ```bash
 bun install --frozen-lockfile
-bunx playwright install chromium   # 本机尚无该固定版本浏览器时执行
+./node_modules/.bin/playwright install chromium   # 锁定安装 Playwright 1.61.1 对应的 Chromium 149.0.7827.55（切勿运行未锁版本的 bunx playwright install）
 bun run typecheck
 bun run test          # 业务套件：MEDIAOPS_QA_MODE=static，不启 Chromium
 bun run test:qa       # 完整 Nu/Playwright 集成测，单并发，timeout 180s
@@ -198,6 +205,15 @@ bun run build
 bun run qa:release    # golden 夹具 + Playwright CLI workers=1
 bun run validate
 # 可选：bun run test:all  # test + test:qa + qa:release
+```
+
+宿主插件升级会切换插件缓存目录，如需在安装态跨版本持久化重度 QA 依赖（不随插件升级丢失），可在 `${CRABCODE_PLUGIN_DATA}/qa-runtime`（或显式指定的 `MEDIAOPS_QA_RUNTIME_DIR`，须由当前用户拥有且不可组/他写、非符号链接）中一次性安装锁定版本：
+
+```bash
+mkdir -p "${CRABCODE_PLUGIN_DATA}/qa-runtime" && chmod 700 "${CRABCODE_PLUGIN_DATA}/qa-runtime"
+cd "${CRABCODE_PLUGIN_DATA}/qa-runtime"
+bun add --exact @playwright/test@1.61.1 @axe-core/playwright@4.12.1 vnu-jar@26.7.15
+bunx playwright@1.61.1 install chromium
 ```
 
 | 脚本 | 行为 |
@@ -220,7 +236,7 @@ bun run validate
 
 残余边界：
 
-- 地址解析与连接已钉到同一核验公网 IP，并对每次跳转重做校验，关闭了实现内的 DNS validate/connect 重绑定窗口；它仍不能替代部署环境的出站代理、防火墙和审计策略。
+- 地址解析与连接已钉到同一核验公网 IP，并对每次跳转重做校验，关闭了实现内的 DNS validate/connect 重绑定窗口；它仍不能替代部署环境的出站代理、防火墙和审计策略。同时因直连公网 IP 不走环境变量代理（`HTTP_PROXY`/`HTTPS_PROXY`），在强制出站代理网络下 `research.capture` 与 `trends.search` 需改为在宿主研究代理侧采集或等待受控代理支持。
 - 网络采集只接受受限大小的纯文本、HTML/XHTML 和 JSON，不采集一般 XML 或 PDF；PDF 证据必须走另行受控提取流程，在此之前保持 `action_required`。
 - 组织域、责任发布者和近似内容聚类降低“换域名转载”伪独立风险，但隐蔽媒体集团关系或大幅改写的同源通稿仍需事实核查者判断。
 - SQLite 解决同机多进程事务、CAS 和尾部竞态；数据库、profile 文件和冻结产物仍处于同一本地信任域。拥有完整文件系统改写权限的攻击者不受外部签名日志约束，强对抗场景仍应增加只追加远端审计或签名存证。

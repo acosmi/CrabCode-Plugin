@@ -10,8 +10,8 @@
   "plugins": [
     {
       "name": "crabcode-setup",
-      "source": "./",
-      "version": "0.3.0",
+      "source": "./plugins/crabcode-setup",
+      "version": "0.3.1",
       "displayName": "CrabCode 一键配置",
       "shortDescription": "分析仓库并推荐 CrabCode 原生自动化:技能、钩子、智能体、插件与 MCP 服务",
       "longDescription": "扫描当前仓库结构与工作流,推荐适合的 CrabCode 原生自动化能力(技能 Skills、钩子 Hooks、智能体 Agents、插件 Plugins、MCP 服务),帮助快速把项目接入 CrabCode 生态。",
@@ -1481,7 +1481,7 @@
     {
       "name": "crabcode-office-suite",
       "source": "./plugins/crabcode-office-suite",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "displayName": "CrabCode 办公套件",
       "shortDescription": "撰写与编辑 Office 文档的技能与工具:表格、Word、演示文稿与 PDF",
       "longDescription": "用于撰写和编辑 Office 文档的 CrabCode 技能与 TypeScript 辅助工具,覆盖电子表格(xlsx)、Word 文档(docx)、演示文稿(pptx)与 PDF 的创建与编辑。",
@@ -1576,7 +1576,7 @@
     {
       "name": "crabcode-media-ops",
       "source": "./plugins/crabcode-media-ops",
-      "version": "0.4.5",
+      "version": "0.4.6",
       "displayName": "CrabCode 新媒体运营",
       "shortDescription": "参考隔离、联网可信来源、原创审校与精排白底 HTML 交付",
       "longDescription": "面向媒体与自媒体团队的可审计工作流：第三方参考原文隔离、可核验联网研究、公众号独立观点、工具生成的原创与编辑复核、快速/完整/增量风格表单、多平台适配、精排白底 HTML 主交付、Markdown 备份，以及绑定内容/渲染/产物字节的人工审批与冻结发布包。 安装后需在插件设置中填写本机编辑者 ID 与显示名（local-editorial 低保证身份），随后 mediaops 本地服务自动启动；正式多人审批仍需宿主注入不同主体。",
@@ -2537,41 +2537,6 @@
           "skills": [
             "source-code-material",
             "manual-material"
-          ]
-        }
-      ]
-    },
-    {
-      "name": "crabcode-html-video",
-      "source": "./plugins/crabcode-html-video",
-      "version": "0.1.3",
-      "displayName": "HTML 视频渲染",
-      "shortDescription": "HTML→视频：content-graph 分镜 + 逐帧 HTML + 确定性渲染 sidecar",
-      "longDescription": "按 content-graph 生成分镜，逐帧产出可 seek 的 HTML，经用户确认后由 MCP sidecar 调用渲染 worker 合成为 MP4。Sidecar 不调模型、不持 key。",
-      "defaultPrompt": [
-        "帮我把这段产品介绍做成 30 秒讲解视频",
-        "用 /render-video 从零创作一条数据可视化短片",
-        "检查本机 HTML 视频渲染环境（doctor）"
-      ],
-      "brandColor": "#06b6d4",
-      "description": "HTML-to-video storyboard + seekable frame HTML + deterministic render sidecar.",
-      "category": "html-video",
-      "tags": [
-        "html-video",
-        "video",
-        "render",
-        "storyboard",
-        "mcp",
-        "media"
-      ],
-      "tier": "capability",
-      "groups": [
-        {
-          "name": "storyboard",
-          "displayName": "分镜与帧",
-          "skills": [
-            "video-storyboard",
-            "video-frames"
           ]
         }
       ]

@@ -94,7 +94,7 @@ The `crabcode-office-suite` plugin bundles a TypeScript runtime under
 `plugins/crabcode-office-suite/src/`. Use the runtime instead of an
 ad-hoc Python script.
 
-- `crabcode-office xlsx summarize <path>` — print a JSON metadata block.
+- `node "${CRABCODE_PLUGIN_ROOT}/dist/cli.js" xlsx summarize <path>` — print a JSON metadata block.
 - `summarize(path)` — programmatic surface for diagnostics.
 - `recalculate(path)` — placeholder for engine-driven recalculation; wire an
   adapter before relying on calculated values.

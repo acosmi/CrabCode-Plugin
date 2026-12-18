@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun ${CRABCODE_PLUGIN_ROOT}/src/sessionStart.ts",
+            "command": "bun --no-install --no-env-file --config=\"${CRABCODE_PLUGIN_ROOT}/bunfig.toml\" \"${CRABCODE_PLUGIN_ROOT}/src/sessionStart.ts\"",
             "timeout": 5
           }
         ]

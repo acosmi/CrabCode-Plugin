@@ -29,7 +29,7 @@ Commands support these frontmatter fields:
 - **description**: Short description shown in /help
 - **argument-hint**: Hints for command arguments shown to user
 - **allowed-tools**: Pre-approved tools for this command (reduces permission prompts)
-- **model**: Override the model (e.g., "<model-id>", "<model-id>", "<model-id>")
+- **model**: Override the model (e.g., "inherit", "best", "planmode")
 
 ## Example Usage
 

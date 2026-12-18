@@ -18,13 +18,15 @@ import {
   resolveMediaOpsQaMode,
   verifyHandler,
 } from '../src/tools/delivery.ts'
-import type { TrustedPrincipal } from '../src/identity.ts'
+import { toolRolePolicies, type TrustedPrincipal } from '../src/identity.ts'
 
 export const DISCLOSURE = '本文包含 AI 辅助创作内容'
 // Business fixtures no longer launch Chromium; full-QA suites raise timeout via package scripts.
 setDefaultTimeout(60_000)
 
-export function testPrincipal(principalId: string, roles: string[] = ['*']): TrustedPrincipal {
+const ALL_EXPLICIT_ROLES = [...new Set(toolRolePolicies().map((entry) => entry.role))]
+
+export function testPrincipal(principalId: string, roles: string[] = ALL_EXPLICIT_ROLES): TrustedPrincipal {
   const normalized = principalId.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
   return {
     principalId: normalized,

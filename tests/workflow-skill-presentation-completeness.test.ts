@@ -8,9 +8,10 @@ const EXPECTED_WORKFLOW_SKILLS = 316
 const EXPECTED_INVOCATION_SET_SHA256 = '8fdfcd6fdd39d7fa952c6d0f554ed675429597869cac28f9239269588228ab33'
 // Updated 2026-09-12 for the crablaw-cn matter-core conflict-check / new-matter
 // SKILL.md routing changes (coverage-incomplete, .pending, exit code 3), then again on
-// 2026-09-12 round 2 (media draft export + law finalize/policy routing); the 316
-// invocation identities remain unchanged and are pinned independently.
-const EXPECTED_MODEL_CONTENT_SHA256 = 'a71678bd18ac302230667deaf261c238968eaf6d60a39c82fa8dd049e767616f'
+// 2026-09-12 round 2 (media draft export + law finalize/policy routing), and on
+// 2026-12-18 (F18 crabcode-spreadsheets CLI path + F20 crabwork-productivity currency
+// formatting); the 316 invocation identities remain unchanged and are pinned independently.
+const EXPECTED_MODEL_CONTENT_SHA256 = '7fe497df7589967a1c701b895602e880b69f28f13709e9b00a19db8146708345'
 const HAN = /[\u3400-\u9fff]/u
 
 function sha256(value: string): string {

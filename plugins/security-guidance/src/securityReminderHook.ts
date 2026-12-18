@@ -137,7 +137,13 @@ export function checkPatterns(filePath: string, content: string): Match {
 }
 
 function stateDir(): string {
-  return path.join(os.homedir(), ".crabcode");
+  const override = process.env.CRABCODE_CONFIG_DIR?.trim() || process.env.WROKCODE_CONFIG_DIR?.trim();
+  if (override) return override;
+  const primary = path.join(os.homedir(), ".crabcode");
+  if (existsSync(primary)) return primary;
+  const secondary = path.join(os.homedir(), ".wrokcode");
+  if (existsSync(secondary)) return secondary;
+  return primary;
 }
 
 function stateFile(sessionId: string): string {

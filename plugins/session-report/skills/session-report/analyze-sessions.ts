@@ -48,7 +48,16 @@ function flag(name, dflt) {
   const v = argv[i + 1]
   return v === undefined || v.startsWith('--') ? true : v
 }
-const ROOT = flag('--dir', path.join(os.homedir(), '.crabcode', 'projects'))
+function resolveDefaultProjectsRoot() {
+  const override = process.env.CRABCODE_CONFIG_DIR?.trim() || process.env.WROKCODE_CONFIG_DIR?.trim()
+  if (override) return path.join(override, 'projects')
+  const primary = path.join(os.homedir(), '.crabcode', 'projects')
+  if (fs.existsSync(primary)) return primary
+  const secondary = path.join(os.homedir(), '.wrokcode', 'projects')
+  if (fs.existsSync(secondary)) return secondary
+  return primary
+}
+const ROOT = flag('--dir', resolveDefaultProjectsRoot())
 const AS_JSON = argv.includes('--json')
 const TOP_N = parseInt(flag('--top', '15'), 10)
 const SINCE = parseSince(flag('--since', null))
