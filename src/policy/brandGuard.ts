@@ -12,7 +12,6 @@ export type BrandViolation = {
 
 export type BrandScanOptions = {
   ignore?: string[];
-  bundleMode?: boolean;
 };
 
 // A reviewed exception: a functional third-party endpoint or false positive that
@@ -75,33 +74,12 @@ export function prohibitedTerms(): string[] {
   return TERM_PARTS.map((parts) => parts.join(""));
 }
 
-export function scanText(text: string, file = "input", options: { bundleMode?: boolean } = {}): BrandViolation[] {
+export function scanText(text: string, file = "input"): BrandViolation[] {
   const violations: BrandViolation[] = [];
   const lines = text.split(/\r?\n/);
-  for (const [lineIndex, rawLine] of lines.entries()) {
-    const line = options.bundleMode
-      ? rawLine.replace(/data:font\/[a-z0-9+.-]+;base64,[A-Za-z0-9+/=]+/gi, "data:font/redacted")
-      : rawLine;
+  for (const [lineIndex, line] of lines.entries()) {
     for (const term of prohibitedTerms()) {
-      let index = -1;
-      if (options.bundleMode) {
-        const escaped = escapeRegex(term);
-        const needsLeftBoundary = /^[a-z]/i.test(term);
-        const needsRightBoundary = /[a-z]$/i.test(term);
-        // Only the audio-codec extension collides after a dot; every other term
-        // keeps strict left boundary so hostnames like api.<vendor>.com are caught.
-        const leftBoundary = term.toLowerCase() === ["op", "us"].join("")
-          ? "(?<![A-Za-z0-9_.])"
-          : "(?<![A-Za-z0-9_])";
-        const pattern = new RegExp(
-          `${needsLeftBoundary ? leftBoundary : ""}${escaped}${needsRightBoundary ? "(?![A-Za-z0-9_])" : ""}`,
-          "i",
-        );
-        const match = pattern.exec(line);
-        index = match ? match.index : -1;
-      } else {
-        index = line.toLowerCase().indexOf(term.toLowerCase());
-      }
+      const index = line.toLowerCase().indexOf(term.toLowerCase());
       if (index >= 0) {
         violations.push({
           file,
@@ -128,16 +106,11 @@ export async function scanPathDetailed(
   const ignores = [...DEFAULT_IGNORES, ...(options.ignore ?? [])];
   const stats = await stat(root);
   if (stats.isFile()) {
-    return {
-      violations: await scanFile(root, path.dirname(root), ignores, options.bundleMode === true),
-      staleAllowlistEntries: [],
-    };
+    return { violations: await scanFile(root, path.dirname(root), ignores), staleAllowlistEntries: [] };
   }
 
   const files = await listFiles(root, root, ignores);
-  const results = await Promise.all(
-    files.map((file) => scanFile(file, root, ignores, options.bundleMode === true)),
-  );
+  const results = await Promise.all(files.map((file) => scanFile(file, root, ignores)));
   const raw = results.flat();
 
   const allowlist = await loadAllowlist(root);
@@ -215,12 +188,7 @@ export function formatStaleAllowlistEntries(entries: BrandAllowlistEntry[]): str
     .join("\n");
 }
 
-async function scanFile(
-  filePath: string,
-  root: string,
-  ignores: string[],
-  bundleMode = false,
-): Promise<BrandViolation[]> {
+async function scanFile(filePath: string, root: string, ignores: string[]): Promise<BrandViolation[]> {
   const relative = normalizePath(path.relative(root, filePath));
   if (isIgnored(relative, ignores) || BINARY_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
     return [];
@@ -231,7 +199,7 @@ async function scanFile(
   } catch {
     return [];
   }
-  return scanText(text, relative || path.basename(filePath), { bundleMode });
+  return scanText(text, relative || path.basename(filePath));
 }
 
 async function listFiles(root: string, current: string, ignores: string[]): Promise<string[]> {

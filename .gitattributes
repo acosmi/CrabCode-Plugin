@@ -18,7 +18,6 @@
 # Generated bundles may contain semantically significant whitespace in template
 # literals. Keep source whitespace checks strict while treating dist as binary-like
 # build output for Git whitespace diagnostics.
-plugins/crabcode-html-video/dist/** -whitespace
 plugins/crabcopyright-cn/dist/** -whitespace
 
 # Byte-faithful provenance patch: whitespace is evidence and must not be normalized.

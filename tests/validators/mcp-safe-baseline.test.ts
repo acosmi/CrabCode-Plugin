@@ -72,6 +72,17 @@ type HardenedEntry = {
   hardenedVersion: string;
 };
 
+type RetiredEntry = {
+  pluginId: string;
+  serverName: string;
+  transport: string;
+  retiredConfigPath: string;
+  supersededConfigSha256: string;
+  previousVersion: string;
+  action: string;
+  reason: string;
+};
+
 const allowedPlugins = [...MCP_ALLOWED_LOCAL_SERVERS.keys()].sort();
 const restore = json("docs/audit/evidence/2026-09-12-mcp-restore/restore-inventory.json") as {
   baselineId: string;
@@ -83,6 +94,7 @@ const hardening = json("docs/audit/evidence/2026-12-18-mcp-hardening/hardening-i
   baselineId: string;
   supersedesBaselineId: string;
   hardened: HardenedEntry[];
+  retired: RetiredEntry[];
 };
 
 describe("MCP first-party local baseline", () => {
@@ -185,17 +197,26 @@ describe("MCP first-party local baseline", () => {
       }
     }
 
+    // The 2026-08-22 containment inventory's allowedRuntime (crabcode-html-video)
+    // was formally retired and removed from the repository on 2026-12-18.
     const allowed = evidence.allowedRuntime;
-    expect(allowed.pluginId).toBe(MCP_ALLOWED_PLUGIN);
-    expect(allowed.serverName).toBe(MCP_ALLOWED_SERVER);
-    expect(MCP_ALLOWED_LOCAL_SERVERS.get(allowed.pluginId)).toBe(allowed.serverName);
     expect(allowed.safeVersion).toBe(nextPatch(allowed.previousVersion));
-    const allowedHardened = hardening.hardened.find((item) => item.pluginId === allowed.pluginId);
-    expect(allowedHardened, allowed.pluginId).toBeDefined();
-    expect(allowedHardened!.supersededConfigSha256).toBe(allowed.configSha256);
-    const allowedManifestVersion = json(`plugins/${MCP_ALLOWED_PLUGIN}/.crabcode-plugin/plugin.json`).version as string;
-    expect(versionAtLeast(allowedManifestVersion, allowed.safeVersion)).toBe(true);
-    expect(entries.get(MCP_ALLOWED_PLUGIN).version).toBe(allowedManifestVersion);
+    expect(MCP_ALLOWED_LOCAL_SERVERS.has(allowed.pluginId)).toBe(false);
+    expect(existsSync(path.join(root, "plugins", allowed.pluginId))).toBe(false);
+    expect(existsSync(path.join(root, allowed.configPath))).toBe(false);
+    expect(entries.has(allowed.pluginId)).toBe(false);
+
+    const retiredRecord = hardening.retired.find((item) => item.pluginId === allowed.pluginId);
+    expect(retiredRecord, allowed.pluginId).toBeDefined();
+    expect(retiredRecord!.serverName).toBe(allowed.serverName);
+    expect(retiredRecord!.retiredConfigPath).toBe(allowed.configPath);
+    expect(retiredRecord!.supersededConfigSha256).toBe(allowed.configSha256);
+    expect(retiredRecord!.previousVersion).toBe(allowed.safeVersion);
+    expect(retiredRecord!.action).toBe("removed-from-repository");
+
+    expect(MCP_ALLOWED_LOCAL_SERVERS.get(MCP_ALLOWED_PLUGIN)).toBe(MCP_ALLOWED_SERVER);
+    const activeManifestVersion = json(`plugins/${MCP_ALLOWED_PLUGIN}/.crabcode-plugin/plugin.json`).version as string;
+    expect(entries.get(MCP_ALLOWED_PLUGIN).version).toBe(activeManifestVersion);
   });
 
   // The restore inventory is frozen history; the hardening inventory supersedes
@@ -245,6 +266,13 @@ describe("MCP first-party local baseline", () => {
       expect(versionAtLeast(manifestVersion, entry.hardenedVersion), `${entry.pluginId} ${manifestVersion} < hardened ${entry.hardenedVersion}`).toBe(true);
       expect(packageVersion, entry.pluginId).toBe(manifestVersion);
       expect(marketplaceEntry.version, entry.pluginId).toBe(manifestVersion);
+    }
+
+    for (const entry of hardening.retired) {
+      expect(MCP_ALLOWED_LOCAL_SERVERS.has(entry.pluginId), entry.pluginId).toBe(false);
+      expect(existsSync(path.join(root, "plugins", entry.pluginId)), entry.pluginId).toBe(false);
+      expect(existsSync(path.join(root, entry.retiredConfigPath)), entry.retiredConfigPath).toBe(false);
+      expect(marketplace.plugins.some((item: any) => item.name === entry.pluginId), entry.pluginId).toBe(false);
     }
   });
 

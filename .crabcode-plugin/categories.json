@@ -93,10 +93,5 @@
     "id": "ip-management",
     "displayName": "知识产权材料管理",
     "description": "知识产权申报材料的准备与管理工作流(软著登记等),独立于法律工作流。"
-  },
-  {
-    "id": "html-video",
-    "displayName": "HTML 视频",
-    "description": "HTML→视频分镜创作与确定性渲染（seek-and-capture）。"
   }
 ]

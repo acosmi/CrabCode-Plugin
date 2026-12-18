@@ -34,7 +34,7 @@ const errorsOf = (issues: Awaited<ReturnType<typeof validateMcpContract>>) =>
   issues.filter((issue) => issue.severity === "error");
 
 describe("mcp contract validator", () => {
-  test("accepts the one pinned required html-video sidecar with a committed distribution artifact", async () => {
+  test("rejects the retired html-video sidecar if re-introduced outside the allow table", async () => {
     const root = await makeTempRoot();
     await writeMarketplace(root, [{ name: "crabcode-html-video", version: "1.0.0" }]);
     await writePlugin(root, "crabcode-html-video", {
@@ -44,7 +44,9 @@ describe("mcp contract validator", () => {
       ".mcp.json": { mcpServers: { "html-video": { command: "bun", args: ["--no-install", "--no-env-file", "${CRABCODE_PLUGIN_ROOT}/dist/server.js"] } } },
       "dist/server.js": "// bundled",
     });
-    expect(await validateMcpContract(root)).toEqual([]);
+    const messages = errorsOf(await validateMcpContract(root)).map((issue) => issue.message).join("\n");
+    expect(messages).toContain("permits .mcp.json only");
+    expect(messages).toContain("requiredMcpServers is reserved");
   });
 
   test("accepts the media-ops sidecar with host-injected user_config principals", async () => {
@@ -183,9 +185,9 @@ describe("mcp contract validator", () => {
 
   test("rejects a remote server even when it is placed under the allowed plugin", async () => {
     const root = await makeTempRoot();
-    await writePlugin(root, "crabcode-html-video", {
-      ".crabcode-plugin/plugin.json": { name: "crabcode-html-video", version: "1.0.0", requiredMcpServers: ["html-video"] },
-      ".mcp.json": { mcpServers: { "html-video": { type: "http", url: "https://example.invalid/mcp" } } },
+    await writePlugin(root, "crabcode-media-ops", {
+      ".crabcode-plugin/plugin.json": { name: "crabcode-media-ops", version: "1.0.0", requiredMcpServers: ["mediaops"] },
+      ".mcp.json": { mcpServers: { mediaops: { type: "http", url: "https://example.invalid/mcp" } } },
     });
     const messages = errorsOf(await validateMcpContract(root)).map((issue) => issue.message).join("\n");
     expect(messages).toContain("remote/SSE server");
@@ -236,12 +238,12 @@ describe("mcp contract validator", () => {
 
   test("rejects trailing --no-install after entrypoint, missing bunfig.toml, and short-form package installers", async () => {
     const root = await makeTempRoot();
-    await writeMarketplace(root, [{ name: "crabcode-html-video", version: "1.0.0" }]);
-    await writePlugin(root, "crabcode-html-video", {
-      ".crabcode-plugin/plugin.json": { name: "crabcode-html-video", version: "1.0.0", requiredMcpServers: ["html-video"] },
+    await writeMarketplace(root, [{ name: "crabcode-media-ops", version: "1.0.0" }]);
+    await writePlugin(root, "crabcode-media-ops", {
+      ".crabcode-plugin/plugin.json": { name: "crabcode-media-ops", version: "1.0.0", requiredMcpServers: ["mediaops"] },
       ".mcp.json": {
         mcpServers: {
-          "html-video": {
+          mediaops: {
             command: "bun",
             args: ["--no-env-file", "${CRABCODE_PLUGIN_ROOT}/dist/server.js", "--no-install"],
           },

@@ -200,12 +200,5 @@ describe("policy checks", () => {
     const singleHits = await scanPath(distFile);
     expect(singleHits).toHaveLength(1);
     expect(singleHits[0]?.term).toBe(token);
-
-    const vendor = ["anth", "ropic"].join("");
-    const codec = ["op", "us"].join("");
-    const xmlFn = `function en${["co", "dex"].join("")}ML() {}`;
-    expect(scanText(`${xmlFn}\nargs.push("lib${codec}", ".${codec}")\n`, "bundle.js", { bundleMode: true })).toEqual([]);
-    const vendorHits = scanText(`const url = "https://api.${vendor}.com/v1";`, "bundle.js", { bundleMode: true });
-    expect(vendorHits.some((hit) => hit.term === vendor)).toBe(true);
   });
 });
