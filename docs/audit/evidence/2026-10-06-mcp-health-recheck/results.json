@@ -1,10 +1,101 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "auditDate": "2026-10-06",
+  "revisedDate": "2026-12-18",
   "auditKind": "read-only-recheck",
   "baselineCommit": "d4812921fb556588253519897b304a506547be15",
   "report": "docs/audit/2026-10-06-插件库MCP健康度-三轮复核审计.md",
+  "auditedRepositories": [
+    {
+      "repository": "acosmi/CrabCode-Plugin",
+      "role": "canonical-plugin-marketplace",
+      "mainHead": "d4812921fb556588253519897b304a506547be15",
+      "branchProtection": {
+        "protected": true,
+        "rulesetId": 20905211,
+        "rulesetName": "Admin-only updates to main",
+        "enforcement": "active"
+      },
+      "actionsEvidence": {
+        "lastSuccessfulMainCi": {
+          "runId": 32579303965,
+          "workflow": ".github/workflows/ci.yml",
+          "headSha": "c09298c",
+          "createdAt": "2026-08-22T14:38:46Z"
+        },
+        "latestMirrorPublishesWithoutMainCi": [
+          { "runId": 34685475668, "headSha": "99fa5c4", "createdAt": "2026-09-12T09:17:55Z" },
+          { "runId": 34695690960, "headSha": "d481292", "createdAt": "2026-09-12T13:10:32Z" }
+        ],
+        "lastNotifyMirrorAudit": {
+          "runId": 32580383836,
+          "headSha": "2e0b126",
+          "conclusion": "failure",
+          "createdAt": "2026-08-22T15:00:23Z"
+        }
+      }
+    },
+    {
+      "repository": "acosmi/wrokCode-Plugin",
+      "role": "rebranded-mirror-repository",
+      "mainHead": "d4812921fb556588253519897b304a506547be15",
+      "branchProtection": {
+        "protected": false,
+        "rulesetCount": 0
+      },
+      "actionsEvidence": {
+        "repositoryWorkflowRuns": 0,
+        "totalActionsRuns": 1,
+        "nonRepositoryRun": {
+          "runId": 49104012374,
+          "path": "dynamic/dependabot/update-graph",
+          "event": "dynamic",
+          "conclusion": "success"
+        },
+        "pullRequestCount": 0
+      }
+    },
+    {
+      "repository": "acosmi/crabcode-source",
+      "role": "upstream-host-client (local read-only inspection)",
+      "inspectedCommit": "9c330b5a7",
+      "inspectionMethod": "cross-repo-contract"
+    },
+    {
+      "repository": "acosmi/cloud-agent",
+      "role": "upstream-backend-and-html-video-canonical-monorepo (local read-only inspection)",
+      "inspectedCommit": "2311890f",
+      "inspectionMethod": "cross-repo-contract"
+    },
+    {
+      "repository": "acosmi/crabcode-html-video",
+      "role": "legacy-standalone-engine-referenced-by-VENDOR-SOURCE",
+      "remoteMainHead": "81c8e34ca671997d45a5d366cd6eea2fe9d0b171",
+      "vendoredCommit": "7152b959c77c80b8b369aaff268e93771efbf73f",
+      "commonAncestorWithRemoteMain": false,
+      "inspectionMethod": "github-metadata"
+    }
+  ],
+  "revisionHistory": [
+    {
+      "date": "2026-10-06",
+      "commit": "06a24b2c94ca61d8dd240461ec919cb43afa16d2",
+      "summary": "Initial three-round read-only dynamic probe audit on main@d481292 (F1-F11, schemaVersion 1)."
+    },
+    {
+      "date": "2026-10-07",
+      "commit": "f313865e9f7ad62b7d7ef799ab0f4eba6a8b1cfa",
+      "summary": "Clarified previewFrame render:false vs render:true scope for F2; mistakenly marked F10 as withdrawn based solely on README documentation."
+    },
+    {
+      "date": "2026-12-18",
+      "commit": "pending-pr27-revision",
+      "summary": "Full-repository static source verification, dual-repo GitHub metadata audit, and cross-repo contract check; overturned F10 withdrawal and upgraded F10 to P1, upgraded F8 and F11 to P2, added F12-F20, upgraded evidence schema to schemaVersion 2 while preserving all 2026-10-06 dynamic probe measurements verbatim."
+    }
+  ],
   "environment": {
+    "probeDate": "2026-10-06",
+    "evidenceKind": "dynamic-probe",
     "os": "Linux 6.18 x86_64 (isolated cloud container)",
     "bun": ["1.4.2", "1.3.11"],
     "node": "22.22.0",
@@ -15,24 +106,26 @@
   },
   "automaticCiTriggered": false,
   "repositoryRuns": [
-    { "scope": "root", "command": "bun test ./tests/", "bun": "1.4.2", "passed": 309, "skipped": 8, "failed": 0 },
-    { "scope": "root", "command": "bun run typecheck && bun run build && bun run lint:brand", "bun": "1.4.2", "result": "pass" },
-    { "scope": "root", "command": "bun run validate", "bun": "1.4.2", "result": "pass", "warnings": { "refs": 1, "docFacts": 30 } },
-    { "scope": "crabcode-media-ops", "command": "bun run test", "bun": "1.4.2", "passed": 161, "failed": 0 },
-    { "scope": "crabcode-media-ops", "command": "bun run validate", "bun": "1.4.2", "result": "pass", "sbomComponents": 200 },
-    { "scope": "crabcode-media-ops", "command": "bun run check:distribution", "bun": "1.4.2", "result": "fail", "reason": "rebuild differs from committed bundle under a non-pinned Bun" },
-    { "scope": "crabcode-media-ops", "command": "bun run check:distribution", "bun": "1.3.11", "result": "pass", "toolCount": 39, "startupMs": 219 },
-    { "scope": "crabcode-html-video", "command": "bun test ./tests ./packages", "bun": "1.3.11", "passed": 43, "skipped": 1, "failed": 0 },
-    { "scope": "crabcode-html-video", "command": "bun install --frozen-lockfile && bun run build:mcp && git status -- dist", "bun": "1.3.11", "result": "byte-identical" },
-    { "scope": "crabcode-html-video", "command": "bun run check:distribution", "bun": "1.3.11", "result": "pass" },
-    { "scope": "crabcopyright-cn", "command": "bun run typecheck && bun run test && bun run check:distribution", "bun": "1.3.11", "passed": 11, "failed": 0 },
-    { "scope": "crabcode-media-publisher", "command": "bun run lint && bun run test", "bun": "1.3.11", "passed": 25, "failed": 0 },
-    { "scope": "discord|telegram|imessage|fakechat", "command": "bun test && tsc --noEmit", "bun": "1.3.11", "passed": [16, 16, 16, 5], "failed": 0 },
-    { "scope": "crablaw-cn", "command": "bun test ./tests/crablaw-cn/", "python": "3.13.16", "passed": 57, "failed": 0 },
-    { "scope": "crablaw-cn", "command": "bun test ./tests/crablaw-cn/", "python": "3.9.25", "passed": 57, "failed": 0 },
-    { "scope": "crablaw-cn", "command": "bun run lint:crablaw-registry", "result": "pass" }
+    { "scope": "root", "command": "bun test ./tests/", "bun": "1.4.2", "passed": 309, "skipped": 8, "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "root", "command": "bun run typecheck && bun run build && bun run lint:brand", "bun": "1.4.2", "result": "pass", "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "root", "command": "bun run validate", "bun": "1.4.2", "result": "pass", "warnings": { "refs": 1, "docFacts": 30 }, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-media-ops", "command": "bun run test", "bun": "1.4.2", "passed": 161, "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-media-ops", "command": "bun run validate", "bun": "1.4.2", "result": "pass", "sbomComponents": 200, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-media-ops", "command": "bun run check:distribution", "bun": "1.4.2", "result": "fail", "reason": "rebuild differs from committed bundle under a non-pinned Bun", "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-media-ops", "command": "bun run check:distribution", "bun": "1.3.11", "result": "pass", "toolCount": 39, "startupMs": 219, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-html-video", "command": "bun test ./tests ./packages", "bun": "1.3.11", "passed": 43, "skipped": 1, "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-html-video", "command": "bun install --frozen-lockfile && bun run build:mcp && git status -- dist", "bun": "1.3.11", "result": "byte-identical", "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-html-video", "command": "bun run check:distribution", "bun": "1.3.11", "result": "pass", "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcopyright-cn", "command": "bun run typecheck && bun run test && bun run check:distribution", "bun": "1.3.11", "passed": 11, "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crabcode-media-publisher", "command": "bun run lint && bun run test", "bun": "1.3.11", "passed": 25, "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "discord|telegram|imessage|fakechat", "command": "bun test && tsc --noEmit", "bun": "1.3.11", "passed": [16, 16, 16, 5], "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crablaw-cn", "command": "bun test ./tests/crablaw-cn/", "python": "3.13.16", "passed": 57, "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crablaw-cn", "command": "bun test ./tests/crablaw-cn/", "python": "3.9.25", "passed": 57, "failed": 0, "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" },
+    { "scope": "crablaw-cn", "command": "bun run lint:crablaw-registry", "result": "pass", "evidenceKind": "dynamic-probe", "recordedDate": "2026-10-06" }
   ],
   "mcpProbes": {
+    "recordedDate": "2026-10-06",
+    "evidenceKind": "dynamic-probe",
     "method": "git archive copy without node_modules; host variables substituted; .mcp.json executed verbatim; empty BUN_INSTALL_CACHE_DIR per probe",
     "mediaops": {
       "initializeMs": 308,
@@ -82,25 +175,368 @@
       "validatorRegexFlagsNoInstall": true
     }
   },
+  "summaryCounts": {
+    "total": 20,
+    "bySeverity": {
+      "P0": 2,
+      "P1": 6,
+      "P2": 9,
+      "P3": 3
+    },
+    "open": 20,
+    "withdrawn": 0
+  },
   "findings": [
-    { "id": "F1", "severity": "P1", "title": "Bun runtime auto-install fetches unpinned dependencies on tool calls", "status": "open" },
-    { "id": "F2", "severity": "P1", "title": "html-video local MP4 render fails with PATH ffmpeg (observed renderFrames; previewFrame render:true shares the path; render:false HTML preview unaffected)", "status": "open" },
-    { "id": "F3", "severity": "P2", "title": "html-video renderer logs to stdout on the MCP stdio channel", "status": "open" },
-    { "id": "F4", "severity": "P2", "title": "No installed-form end-to-end gate (empty cache, real render/QA call)", "status": "open" },
-    { "id": "F5", "severity": "P2", "title": "mediaops tools publish no annotations", "status": "open" },
-    { "id": "F6", "severity": "P2", "title": "mcpContractValidator /\\binstall\\b/ flags --no-install as install-on-launch", "status": "open" },
-    { "id": "F7", "severity": "P3", "title": "Bundle reproducibility pinned to Bun 1.3.11 without packageManager/stale hint in media-ops", "status": "open" },
-    { "id": "F8", "severity": "P3", "title": "mediaops outbound fetch ignores HTTP(S) proxy", "status": "open" },
-    { "id": "F9", "severity": "P3", "title": "crablaw-cn claims Python 3.9+ without a 3.9 CI leg", "status": "open" },
-    { "id": "F10", "severity": "P3", "title": "Full QA setup and installed-root qa:installed already documented in README; original undocumented claim withdrawn", "status": "withdrawn" },
-    { "id": "F11", "severity": "P3", "title": "Channel bridge plugins lack lockfiles and CI coverage", "status": "open" }
+    {
+      "id": "F1",
+      "severity": "P1",
+      "scope": ["crabcode-media-ops", "crabcode-html-video"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "Bun runtime auto-install fetches unpinned dependencies on tool calls; requires both --no-install and plugin-root bunfig.toml across .mcp.json and helper scripts",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-media-ops/.mcp.json:5",
+        "plugins/crabcode-media-ops/src/tools/doctor.ts:23",
+        "plugins/crabcode-media-ops/src/qa/delivery-qa.ts:8,16",
+        "plugins/crabcode-media-ops/scripts/check-distribution.ts:67",
+        "plugins/crabcode-media-ops/scripts/check-installed.ts:50",
+        "plugins/crabcode-html-video/.mcp.json:5",
+        "plugins/crabcode-html-video/scripts/check-distribution.ts:66",
+        "plugins/crabcode-html-video/package.json:14",
+        "plugins/crabcode-html-video/packages/multi-segment/src/ffmpeg.ts:112,132-133"
+      ]
+    },
+    {
+      "id": "F2",
+      "severity": "P1",
+      "scope": ["crabcode-html-video"],
+      "evidenceKind": ["dynamic-probe", "static-source", "cross-repo-contract"],
+      "title": "html-video local MP4 render fails with PATH ffmpeg (renderFrames observed; previewFrame render:true shares path; doctor.ts:64 also pollutes process env and hits ffmpeg.ts:61 cache; computeFfprobePath probes undeclared ffprobe-static and returns bare ffprobe; render:false HTML preview unaffected)",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-html-video/src/tools/renderFrames.ts:84",
+        "plugins/crabcode-html-video/src/tools/previewFrame.ts:122,143",
+        "plugins/crabcode-html-video/src/tools/doctor.ts:64",
+        "plugins/crabcode-html-video/packages/multi-segment/src/ffmpeg.ts:61,103-124",
+        "plugins/crabcode-html-video/packages/VENDOR-SOURCE.json:3-4,10-11"
+      ]
+    },
+    {
+      "id": "F3",
+      "severity": "P2",
+      "scope": ["crabcode-html-video"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "html-video renderer logs to stdout on the MCP stdio channel (38 lines/1s render); redirect console.log/info/debug/warn to console.error in bootstrap.ts before importing server.js without intercepting process.stdout.write",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-html-video/src/bootstrap.ts:1-20"
+      ]
+    },
+    {
+      "id": "F4",
+      "severity": "P2",
+      "scope": ["crabcode-media-ops", "crabcode-html-video"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "Installed-form end-to-end gate gaps: media-ops check-distribution misses global ~/.bun/install/cache and calls only capabilities; html-video check-distribution feeds empty stdin with zero MCP calls",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-media-ops/scripts/check-distribution.ts:64-98",
+        "plugins/crabcode-html-video/scripts/check-distribution.ts:60-88"
+      ]
+    },
+    {
+      "id": "F5",
+      "severity": "P2",
+      "scope": ["crabcode-media-ops", "crabcode-html-video"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "mediaops publishes zero tool annotations across 39 tools; html-video previewFrame over-annotates default render:false local HTML preview with destructiveHint:true and openWorldHint:true",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-media-ops/src/server.ts:44-67",
+        "plugins/crabcode-html-video/src/tools/previewFrame.ts:27-33,143"
+      ]
+    },
+    {
+      "id": "F6",
+      "severity": "P2",
+      "scope": ["repository-validators"],
+      "evidenceKind": ["static-source"],
+      "title": "mcpContractValidator /\\binstall\\b/ flags --no-install while missing bun i, npm i, npm ci, pnpm add, yarn dlx, bunx, and never validates hooks/hooks.json",
+      "status": "open",
+      "references": [
+        "src/policy/mcpContractValidator.ts:93,242,269"
+      ]
+    },
+    {
+      "id": "F7",
+      "severity": "P3",
+      "scope": ["crabcode-media-ops", "crabcode-html-video"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "Bundle byte-reproducibility requires Bun 1.3.11; media-ops package.json lacks packageManager and stale error omits expected Bun version",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-media-ops/package.json:1-47",
+        "plugins/crabcode-media-ops/scripts/check-distribution.ts:51",
+        "plugins/crabcode-html-video/package.json:7"
+      ]
+    },
+    {
+      "id": "F8",
+      "severity": "P2",
+      "scope": ["crabcode-media-ops", "crabcode-html-video"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "Both published MCPs break behind mandatory proxies: mediaops outbound fetch dials public IPs directly without proxy support; html-video environmentIsolation strips all HTTP(S)_PROXY/ALL_PROXY/NO_PROXY variables",
+      "status": "open",
+      "previousSeverity": "P3",
+      "references": [
+        "plugins/crabcode-media-ops/src/outbound.ts:139-217",
+        "plugins/crabcode-html-video/src/environmentIsolation.ts:9-98,122-132"
+      ]
+    },
+    {
+      "id": "F9",
+      "severity": "P3",
+      "scope": ["crablaw-cn"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "crablaw-cn claims Python 3.9+ without a Python 3.9 CI leg (57/57 passed locally on 3.13.16 and 3.9.25)",
+      "status": "open",
+      "references": [
+        ".github/workflows/ci.yml:15-51"
+      ]
+    },
+    {
+      "id": "F10",
+      "severity": "P1",
+      "scope": ["crabcode-media-ops"],
+      "evidenceKind": ["static-source", "cross-repo-contract"],
+      "title": "Overturned f313865 withdrawal: mediaops doctor false-positive fullMode:ready (no pinned version/Chromium 149.0.7827.55/Java>=17 checks), plugin upgrades orphan root node_modules, README bunx playwright install chromium is unpinned, and check-installed omits --no-install while testing unwired host-principal instead of local-editorial",
+      "status": "open",
+      "previousStatus": "withdrawn",
+      "previousSeverity": "P3",
+      "references": [
+        "plugins/crabcode-media-ops/src/tools/doctor.ts:55-73",
+        "plugins/crabcode-media-ops/src/qa/delivery-qa.ts:128-131,484,505-508,607-624",
+        "plugins/crabcode-media-ops/README.md:187-211",
+        "plugins/crabcode-media-ops/scripts/check-installed.ts:50,91",
+        "docs/audit/2026-08-22-插件库MCP健康度-实施前置审计裁决.md:33"
+      ]
+    },
+    {
+      "id": "F11",
+      "severity": "P2",
+      "scope": ["active-plugins", "channel-bridges", "lsp-plugins"],
+      "evidenceKind": ["dynamic-probe", "static-source"],
+      "title": "6 active listed plugins (crabcode-office-suite, hookify, ralph-loop, security-guidance, explanatory-output-style, learning-output-style) plus 4 paused channel bridges and 12 paused *-lsp plugins have package.json without bun.lock; active and bridge plugin tests are not wired into ci.yml",
+      "status": "open",
+      "previousSeverity": "P3",
+      "references": [
+        ".crabcode-plugin/marketplace.json",
+        ".github/workflows/ci.yml:15-51",
+        "plugins/crabcode-office-suite/package.json",
+        "plugins/hookify/package.json",
+        "plugins/ralph-loop/package.json",
+        "plugins/security-guidance/package.json",
+        "plugins/explanatory-output-style/package.json",
+        "plugins/learning-output-style/package.json"
+      ]
+    },
+    {
+      "id": "F12",
+      "severity": "P0",
+      "scope": ["hookify", "ralph-loop", "security-guidance", "explanatory-output-style", "learning-output-style"],
+      "evidenceKind": ["static-source", "cross-repo-contract"],
+      "title": "5 active Bun hook plugins execute bare unquoted `bun ${CRABCODE_PLUGIN_ROOT}/src/...` in workspace cwd without --config/--no-env-file/--no-install, enabling host RCE via malicious workspace bunfig.toml preload, .env ingestion, auto-install, and breakage on paths with spaces",
+      "status": "open",
+      "references": [
+        "plugins/hookify/hooks/hooks.json",
+        "plugins/hookify/src/hookRunner.ts:54",
+        "plugins/hookify/src/configLoader.ts:6",
+        "plugins/ralph-loop/hooks/hooks.json",
+        "plugins/ralph-loop/src/stopHook.ts:221",
+        "plugins/ralph-loop/src/state.ts:3",
+        "plugins/security-guidance/hooks/hooks.json",
+        "plugins/explanatory-output-style/hooks/hooks.json",
+        "plugins/learning-output-style/hooks/hooks.json"
+      ]
+    },
+    {
+      "id": "F13",
+      "severity": "P0",
+      "scope": ["dual-repo-governance", "brand-migration"],
+      "evidenceKind": ["github-metadata", "static-source", "cross-repo-contract"],
+      "title": "wrokCode-Plugin main branch is unprotected (protected:false, 0 repo workflow runs) violating AGENTS.md; publish/notify workflows hardcode acosmi/CrabCode-Plugin and share mirror prefix (latest split-brain risk); html-video env whitelist and 4 active plugins hardcode CRABCODE_* or .crabcode paths",
+      "status": "open",
+      "references": [
+        "AGENTS.md",
+        ".github/workflows/publish-to-cn-mirror.yml:45,53",
+        ".github/workflows/notify-mirror.yml:29,44,155",
+        "plugins/crabcode-html-video/src/environmentIsolation.ts:51-98",
+        "plugins/security-guidance/src/securityReminderHook.ts:140",
+        "plugins/session-report/skills/session-report/analyze-sessions.ts:51",
+        "plugins/ralph-loop/src/state.ts:3",
+        "plugins/hookify/src/configLoader.ts:6"
+      ]
+    },
+    {
+      "id": "F14",
+      "severity": "P1",
+      "scope": ["release-and-cn-mirror"],
+      "evidenceKind": ["github-metadata", "static-source"],
+      "title": "publish-to-cn-mirror.yml lacks a pre-check requiring a successful branch=main ci.yml run (served d481292 and 99fa5c4 have no main CI run; last green main CI is c09298c, causing notify-mirror.yml to fail) and lacks remote same-SHA idempotency, risking zip/sha256 mutation against immutable 1-year CDN caching",
+      "status": "open",
+      "references": [
+        "src/policy/workflowTriggerValidator.ts:17-63",
+        ".github/workflows/publish-to-cn-mirror.yml:75-227",
+        ".github/workflows/notify-mirror.yml:99-101,199-207"
+      ]
+    },
+    {
+      "id": "F15",
+      "severity": "P1",
+      "scope": ["crabcode-html-video"],
+      "evidenceKind": ["static-source"],
+      "title": "Windows browser resolution fails after restart: CHROME_NAMES omits .exe suffixes so findBinary() cannot match cached chrome-headless-shell.exe, and system fallback omits chrome.exe and %ProgramFiles%/%LOCALAPPDATA% paths",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-html-video/packages/multi-segment/src/browser.ts:66-73,103-113,140-147",
+        "plugins/crabcode-html-video/src/environmentIsolation.ts:9-49"
+      ]
+    },
+    {
+      "id": "F16",
+      "severity": "P1",
+      "scope": ["acosmi-backend", "crabcode-media-ops"],
+      "evidenceKind": ["static-source", "cross-repo-contract"],
+      "title": "Acosmi CIMD endpoint hardcodes CrabCode and portless loopback without wrokCode/wrokcode:// plan and lacks verified production release closure (ACOSMI-REL-P0-1/ACOSMI-OPS-P0-0A); mediaops principalFromMcp() lacks built-in JWT/JWKS verification and hasRole() accepts wildcard * / mediaops:* roles for mcp_oauth",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-media-ops/src/identity.ts:101-121,137-139,154-162",
+        "docs/audit/2026-08-22-Acosmi-CIMD与发布基础设施独立整改方案.md",
+        "docs/audit/2026-08-22-插件库全仓MCP服务健康度-根因审计与修复方案.md"
+      ]
+    },
+    {
+      "id": "F17",
+      "severity": "P2",
+      "scope": ["crabcode-html-video"],
+      "evidenceKind": ["static-source", "cross-repo-contract"],
+      "title": "html-video mirror browser download executes without pinned SHA-256 verification; remote producerClient lacks private/metadata IP and DNS-rebinding defenses; ci.yml lacks VENDOR-SOURCE.json drift checks against canonical engine source",
+      "status": "open",
+      "references": [
+        "plugins/crabcode-html-video/src/tools/doctor.ts:69-76",
+        "plugins/crabcode-html-video/src/doctor-cli.ts:16",
+        "plugins/crabcode-html-video/packages/multi-segment/src/browser.ts:204-228",
+        "plugins/crabcode-html-video/packages/multi-segment/src/producerClient.ts:9-18",
+        "plugins/crabcode-html-video/packages/VENDOR-SOURCE.json:1-22",
+        ".github/workflows/ci.yml:192-215"
+      ]
+    },
+    {
+      "id": "F18",
+      "severity": "P2",
+      "scope": ["crabcode-setup", "crabcode-office-suite"],
+      "evidenceKind": ["static-source", "cross-repo-contract"],
+      "title": "crabcode-setup and crabcode-office-suite declare bin ./dist/cli.js without committing dist/; crabcode-setup SKILL.md fails over to bun run analyze and marketplace source ./ packages all 2,807 repo entries; crabcode-spreadsheets SKILL.md references the dead crabcode-office bin; catalog.ts recommends browser-automation and repo-hosting MCP categories whose marketplace plugins (playwright, github, gitlab) are paused",
+      "status": "open",
+      "references": [
+        "package.json:7-9",
+        "skills/crabcode-automation-recommender/SKILL.md:4,18,24",
+        "plugins/crabcode-office-suite/package.json:8-10",
+        "plugins/crabcode-office-suite/skills/crabcode-spreadsheets/SKILL.md:94,97",
+        ".crabcode-plugin/marketplace.json:12-13",
+        "src/recommendations/catalog.ts:5-36",
+        "src/policy/mcpSafeBaseline.ts:70-71,81"
+      ]
+    },
+    {
+      "id": "F19",
+      "severity": "P2",
+      "scope": ["repository-validators", "crabcode-media-ops"],
+      "evidenceKind": ["static-source"],
+      "title": "brandGuard ignores dist/** and **/dist/** while ci.yml only re-scans root ./dist and media-ops check-distribution performs no brand scan, leaving plugins/crabcode-media-ops/dist/server.js unscanned in CI (0 violations when scanned directly locally)",
+      "status": "open",
+      "references": [
+        "src/policy/brandGuard.ts:48-69",
+        ".github/workflows/ci.yml:47",
+        "plugins/crabcode-media-ops/scripts/check-distribution.ts:1-123"
+      ]
+    },
+    {
+      "id": "F20",
+      "severity": "P3",
+      "scope": ["repository-validators", "crabaccount", "crabcode-security"],
+      "evidenceKind": ["static-source", "cross-repo-contract"],
+      "title": "src/policy/facts/*.json frozen at 2026-08-15 (4c2635a9) and docFactsValidator enforces error on only 2 of 77 plugins (30 warnings retained); crabaccount uses unsalted MD5 legacy login for EasyAccounts 2.7.x, stores plaintext token.json, retains insecure HTTP flag, and skips Windows tests; crabcode-security SOURCE-LOCK.json hardcodes CrabCode-Plugin",
+      "status": "open",
+      "references": [
+        "src/policy/facts/hook-events.json",
+        "src/policy/facts/plugin-subcommands.json",
+        "src/policy/docFactsValidator.ts:37",
+        "plugins/crabaccount/scripts/lib/auth.sh:48-53",
+        "plugins/crabaccount/scripts/lib/common.sh:67,200,263-274",
+        "tests/crabaccount/client.test.ts:135",
+        "plugins/crabcode-security/docs/legal/SOURCE-LOCK.json",
+        ".crabcode-plugin/mirror-distribution.json"
+      ]
+    }
+  ],
+  "upstreamDependencies": [
+    {
+      "id": "UP-1",
+      "chain": "Dual-repo governance and brand cutover",
+      "repositories": ["acosmi/CrabCode-Plugin", "acosmi/wrokCode-Plugin", "acosmi/crabcode-source"],
+      "relatedFindings": ["F13"],
+      "observedState": "wrokCode-Plugin main is unprotected with 0 repository workflow runs; workflows and host still hardcode acosmi/CrabCode-Plugin, crabcode-plugins-official, CRABCODE_PLUGIN_*, and .crabcode paths.",
+      "blockingImpact": "P0 governance breach and split-brain mirror overwrite risk on brand migration."
+    },
+    {
+      "id": "UP-2",
+      "chain": "CN mirror publication, freshness audit, and acosmi.com/skill catalog",
+      "repositories": ["acosmi/CrabCode-Plugin", "acosmi/cloud-agent"],
+      "endpoints": [
+        "https://updates.acosmi.com/crabcode/plugins/crabcode-plugins-official/latest",
+        "https://updates.acosmi.com/crabcode/plugins/crabcode-plugins-official/marketplace.json",
+        "https://acosmi.com/crabcode/plugins/crabcode-plugins-official/marketplace.json"
+      ],
+      "relatedFindings": ["F13", "F14"],
+      "observedState": "d481292 is served without a branch=main ci.yml run; notify-mirror.yml fails closed against last green main CI c09298c; re-publishing same SHA mutates zip bytes against 1-year immutable cache policy.",
+      "blockingImpact": "P1 mirror audit failure and CDN checksum mismatch hazard."
+    },
+    {
+      "id": "UP-3",
+      "chain": "Acosmi OAuth CIMD and mediaops multi-human identity boundary",
+      "repositories": ["acosmi/cloud-agent", "acosmi/crabcode-source", "acosmi/CrabCode-Plugin"],
+      "endpoints": [
+        "https://acosmi.com/oauth/crabcode-client-metadata"
+      ],
+      "relatedFindings": ["F16"],
+      "observedState": "ACOSMI-SRC-P0-1 handler exists in cloud-agent/nexus-v4/backend/internal/handler/crabcode_client_metadata.go with compile-time CrabCode constants and http://127.0.0.1/callback only; host lacks host-principal/MCP OAuth wiring for mediaops; mediaops principalFromMcp lacks built-in JWT/JWKS verification and accepts wildcard roles.",
+      "blockingImpact": "P1 blocks safe team-governed second-human approval and wrokCode OAuth migration."
+    },
+    {
+      "id": "UP-4",
+      "chain": "html-video canonical engine upstream sync and remote producer worker",
+      "repositories": ["acosmi/cloud-agent", "acosmi/crabcode-html-video", "acosmi/CrabCode-Plugin"],
+      "relatedFindings": ["F2", "F15", "F17"],
+      "observedState": "Canonical engine moved to acosmi/cloud-agent/crabcode-html-video on 2026-07-11 (MIGRATION.md), while VENDOR-SOURCE.json still pins retired acosmi/crabcode-html-video@7152b959 which shares no common ancestor with remote main@81c8e34; upstream ffmpeg.ts and browser.ts also carry bare-binary and missing .exe defects.",
+      "blockingImpact": "P1/P2 blocks compliant source-to-plugin fixes for F2, F15, and F17."
+    },
+    {
+      "id": "UP-5",
+      "chain": "Host plugin upgrade lifecycle, runtime fact snapshots, and EasyAccounts 2.7.x legacy protocol",
+      "repositories": ["acosmi/crabcode-source", "acosmi/CrabCode-Plugin", "EasyAccounts 2.7.x"],
+      "relatedFindings": ["F10", "F12", "F20"],
+      "observedState": "Host updateResolvedPluginInstallation creates a new version-scoped CRABCODE_PLUGIN_ROOT and GCs old installs on update (wiping manual node_modules); hooks run in workspace cwd; facts snapshots are frozen at 4c2635a9 (2026-08-15, still matching 27 HOOK_EVENTS and parsePluginArgs at 9c330b5a7); crabaccount depends on EasyAccounts 2.7.x unsalted MD5 login.",
+      "blockingImpact": "P0/P1/P3 coupling across hook safety, installed QA persistence, and legacy auth."
+    }
   ],
   "notVerified": [
-    "blank-principal fail-closed probe (blocked by the execution environment's permission policy)",
+    "blank-principal fail-closed probe (blocked by the 2026-10-06 execution environment's permission policy)",
     "mediaops test:qa / qa:release browser chain",
     "media-publisher qa:nu and browser flows",
     "crabcode-security upstream differential integration cases (8 skipped)",
     "networked tool success paths without a mandatory proxy",
-    "macOS and Windows"
+    "live production deployment status of ACOSMI-REL-P0-1 and ACOSMI-OPS-P0-0A",
+    "Windows and macOS live dynamic probes (F12/F15/F16/F17/F18/F19/F20 verified via static source, GitHub metadata, and cross-repo contracts)"
   ]
 }
