@@ -53,9 +53,9 @@
 
 现有 crabcode-media-ops 已完成 Gate A，但明确没有真实发布能力：
 
-- plugins/crabcode-media-ops/src/tools/capabilities.ts:27 返回 publish: false。
+- plugins/crabcode-media-ops/src/tools/capabilities.ts:59 返回 publish: false。
 - plugins/crabcode-media-ops/commands/media-publish.md:17 明确说明真实平台发布和浏览器最终点击仍属 Gate B。
-- plugins/crabcode-media-ops/src/tools/capabilities.ts:48-49 已把 HTML 设为默认交付、Markdown 设为备份。
+- plugins/crabcode-media-ops/src/tools/capabilities.ts:80-81 已把 HTML 设为默认交付、Markdown 设为备份。
 
 现有数据模型也不足以直接承载本方案：
 

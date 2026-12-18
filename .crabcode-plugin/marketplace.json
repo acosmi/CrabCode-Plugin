@@ -2563,6 +2563,32 @@
         "statement-import",
         "self-hosted"
       ]
+    },
+    {
+      "name": "crabcode-media-publisher",
+      "source": "./plugins/crabcode-media-publisher",
+      "version": "0.2.0",
+      "displayName": "CrabPublish 媒体发布工作台",
+      "shortDescription": "连接 Acosmi OAuth 2.1 远端发布工作台，完成多平台稿件导入、变体预检、双人审批与合规分发",
+      "longDescription": "面向新媒体与内容团队的 CrabPublish Hub 远端 MCP 发布工作台：通过 Streamable HTTP（https://acosmi.com/publish-hub/mcp）与 Acosmi OAuth 2.1 + PKCE 鉴权，提供 15 个高层发布编排工具（publisher.*）、不可变稿件冻结、微博普通/长博文分离、今日头条跨体裁语义查重、双人分离审批与一次性哈希回执。说明：首次连接需显式完成 Acosmi OAuth 浏览器授权；官方平台通道在未通过真实账号 P0 探测前默认保持 unverified 阻断直发；今日头条本机 Edge 扩展仅在用户本机浏览器运行且零 Cookie 上传。",
+      "defaultPrompt": [
+        "查看 CrabPublish Hub 已登记的媒体账号与能力状态",
+        "把这份定稿导入 CrabPublish Hub 并准备微信和今日头条变体",
+        "检查当前待审批发布批次的状态与远端对账证据"
+      ],
+      "brandColor": "#0071e3",
+      "description": "Governed multi-platform publishing workbench via first-party Streamable HTTP MCP (https://acosmi.com/publish-hub/mcp) with Acosmi OAuth 2.1 + PKCE, frozen revisions, separation-of-duties approval, fail-closed unverified official connectors, and local MV3 Browser Edge coordination.",
+      "category": "media-ops",
+      "tier": "capability",
+      "tags": [
+        "media-publisher",
+        "publishing-hub",
+        "approval",
+        "wechat",
+        "weibo",
+        "toutiao",
+        "mcp"
+      ]
     }
   ]
 }

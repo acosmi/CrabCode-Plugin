@@ -272,7 +272,25 @@ jobs:
           java-version: '21'
       - run: bun install --frozen-lockfile
       - run: bun run lint
+      - run: bun run build:hub
       - run: bun run test
+      - name: Smoke-test compiled CrabPublish Hub Node runtime bundle
+        run: |
+          set -euo pipefail
+          CRABPUBLISH_PORT=4197 \
+          CRABPUBLISH_ALLOW_MEMORY_STORE=1 \
+          CRABPUBLISH_SECRETS_MASTER_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
+          node dist/hub-server.js &
+          HUB_PID=$!
+          trap 'kill "${HUB_PID}" 2>/dev/null || true' EXIT
+          sleep 1
+          curl -fsS http://127.0.0.1:4197/.well-known/oauth-protected-resource/publish-hub/mcp >/dev/null
+          curl -fsS http://127.0.0.1:4197/publish-hub/health/ready >/dev/null
+          STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4197/publish-hub/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}')"
+          test "${STATUS}" = "401"
+      - name: Scan compiled CrabPublish Hub bundle with brand guard
+        working-directory: .
+        run: bun run scripts/lint-brand.ts plugins/crabcode-media-publisher/dist/hub-server.js
       - run: bun run qa:nu
       - name: Run browser flows in the pinned Playwright runtime
         env:

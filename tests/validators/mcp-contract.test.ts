@@ -325,4 +325,48 @@ describe("mcp contract validator", () => {
     expect(messages).toContain('must pass exactly one --config="${CRABCODE_PLUGIN_ROOT}/bunfig.toml"');
     expect(messages).toContain("must ship a plugin-root bunfig.toml");
   });
+
+  test("permits approved first-party remote OAuth server crabpublish-hub and rejects mismatched URL, SSE, or static headers", async () => {
+    const goodRoot = await makeTempRoot();
+    await writeMarketplace(goodRoot, [{ name: "crabcode-media-publisher", version: "0.2.0" }]);
+    await writePlugin(goodRoot, "crabcode-media-publisher", {
+      ".crabcode-plugin/plugin.json": {
+        name: "crabcode-media-publisher",
+        version: "0.2.0",
+        requiredMcpServers: ["crabpublish-hub"],
+      },
+      ".mcp.json": {
+        mcpServers: {
+          "crabpublish-hub": {
+            type: "http",
+            url: "https://acosmi.com/publish-hub/mcp",
+          },
+        },
+      },
+    });
+    expect(await validateMcpContract(goodRoot)).toEqual([]);
+
+    const badRoot = await makeTempRoot();
+    await writeMarketplace(badRoot, [{ name: "crabcode-media-publisher", version: "0.2.0" }]);
+    await writePlugin(badRoot, "crabcode-media-publisher", {
+      ".crabcode-plugin/plugin.json": {
+        name: "crabcode-media-publisher",
+        version: "0.2.0",
+        requiredMcpServers: ["crabpublish-hub"],
+      },
+      ".mcp.json": {
+        mcpServers: {
+          "crabpublish-hub": {
+            type: "sse",
+            url: "http://evil.example/publish-hub/mcp",
+            headers: { Authorization: "Bearer static-secret" },
+          },
+        },
+      },
+    });
+    const badMessages = errorsOf(await validateMcpContract(badRoot)).map((issue) => issue.message).join("\n");
+    expect(badMessages).toContain('must use type "http"');
+    expect(badMessages).toContain('must use exact HTTPS URL "https://acosmi.com/publish-hub/mcp"');
+    expect(badMessages).toContain("must not declare static headers or credentials");
+  });
 });

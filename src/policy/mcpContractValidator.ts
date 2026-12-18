@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   MCP_ALLOWED_LOCAL_SERVERS,
+  MCP_ALLOWED_REMOTE_OAUTH_SERVERS,
   MCP_PAUSED_MARKETPLACE_MARKER,
   MCP_PAUSED_PLUGIN_SET,
 } from "./mcpSafeBaseline.ts";
@@ -29,6 +30,7 @@ type ServerDefinition = {
   url?: unknown;
   type?: unknown;
   env?: unknown;
+  headers?: unknown;
 };
 
 type ShellToken = {
@@ -324,7 +326,10 @@ function userConfigReferences(definition: ServerDefinition): string[] {
 }
 
 function allowedPluginList(): string {
-  return [...MCP_ALLOWED_LOCAL_SERVERS.keys()].join(", ");
+  return [
+    ...MCP_ALLOWED_LOCAL_SERVERS.keys(),
+    ...MCP_ALLOWED_REMOTE_OAUTH_SERVERS.keys(),
+  ].join(", ");
 }
 
 function hasFloatingVersion(parts: string[]): boolean {
@@ -652,16 +657,18 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
     const required = Array.isArray(manifest.requiredMcpServers)
       ? manifest.requiredMcpServers.filter((name): name is string => typeof name === "string")
       : [];
-    const allowedServer = MCP_ALLOWED_LOCAL_SERVERS.get(pluginName);
-    if (allowedServer !== undefined) {
-      if (required.length !== 1 || required[0] !== allowedServer) {
-        issues.push({ severity: "error", path: path.relative(root, manifestPath), message: `MCP safe baseline requires requiredMcpServers=["${allowedServer}"]` });
+    const allowedLocalServer = MCP_ALLOWED_LOCAL_SERVERS.get(pluginName);
+    const allowedRemoteServer = MCP_ALLOWED_REMOTE_OAUTH_SERVERS.get(pluginName);
+    const expectedServerName = allowedLocalServer ?? allowedRemoteServer?.serverName;
+    if (expectedServerName !== undefined) {
+      if (required.length !== 1 || required[0] !== expectedServerName) {
+        issues.push({ severity: "error", path: path.relative(root, manifestPath), message: `MCP safe baseline requires requiredMcpServers=["${expectedServerName}"]` });
       }
       if (!existsSync(path.join(pluginRoot, ".mcp.json"))) {
-        issues.push({ severity: "error", path: path.relative(root, manifestPath), message: `MCP safe baseline requires the bundled ${allowedServer} .mcp.json` });
+        issues.push({ severity: "error", path: path.relative(root, manifestPath), message: `MCP safe baseline requires the ${expectedServerName} .mcp.json` });
       }
     } else if (required.length > 0) {
-      issues.push({ severity: "error", path: path.relative(root, manifestPath), message: `requiredMcpServers is reserved for the first-party local servers (${allowedPluginList()}) during the MCP safe baseline` });
+      issues.push({ severity: "error", path: path.relative(root, manifestPath), message: `requiredMcpServers is reserved for the approved first-party servers (${allowedPluginList()}) during the MCP safe baseline` });
     }
 
     if (MCP_PAUSED_PLUGIN_SET.has(pluginName)) {
@@ -678,9 +685,11 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
     if (!existsSync(mcpPath)) continue;
     const relativeMcp = path.relative(root, mcpPath);
 
-    const allowedServer = MCP_ALLOWED_LOCAL_SERVERS.get(pluginName);
-    if (allowedServer === undefined) {
-      issues.push({ severity: "error", path: relativeMcp, message: `MCP safe baseline permits .mcp.json only for the first-party local servers (${allowedPluginList()})` });
+    const allowedLocalServer = MCP_ALLOWED_LOCAL_SERVERS.get(pluginName);
+    const allowedRemoteServer = MCP_ALLOWED_REMOTE_OAUTH_SERVERS.get(pluginName);
+    const expectedServerName = allowedLocalServer ?? allowedRemoteServer?.serverName;
+    if (expectedServerName === undefined) {
+      issues.push({ severity: "error", path: relativeMcp, message: `MCP safe baseline permits .mcp.json only for the approved first-party servers (${allowedPluginList()})` });
     }
 
     const parsed = await readJson(mcpPath);
@@ -704,12 +713,12 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
 
     const serverNames = Object.keys(servers);
     if (
-      allowedServer !== undefined &&
-      (serverNames.length !== 1 || serverNames[0] !== allowedServer)
+      expectedServerName !== undefined &&
+      (serverNames.length !== 1 || serverNames[0] !== expectedServerName)
     ) {
-      issues.push({ severity: "error", path: relativeMcp, message: `MCP safe baseline permits exactly one server named "${allowedServer}" for ${pluginName}` });
+      issues.push({ severity: "error", path: relativeMcp, message: `MCP safe baseline permits exactly one server named "${expectedServerName}" for ${pluginName}` });
     }
-    if (allowedServer !== undefined) {
+    if (allowedLocalServer !== undefined) {
       const declared = manifest.userConfig && typeof manifest.userConfig === "object" && !Array.isArray(manifest.userConfig)
         ? manifest.userConfig as Record<string, unknown>
         : {};
@@ -744,6 +753,41 @@ export async function validateMcpContract(root: string): Promise<McpContractIssu
       const joined = parts.join(" ");
       const isRequired = required.includes(serverName);
       const url = typeof definition.url === "string" ? definition.url : null;
+
+      const isApprovedRemote =
+        allowedRemoteServer !== undefined && serverName === allowedRemoteServer.serverName;
+
+      if (isApprovedRemote) {
+        if (definition.type !== allowedRemoteServer.type) {
+          issues.push({
+            severity: "error",
+            path: relativeMcp,
+            message: `first-party remote OAuth server "${serverName}" must use type "${allowedRemoteServer.type}" (got ${String(definition.type)})`,
+          });
+        }
+        if (url !== allowedRemoteServer.url || !url.startsWith("https://")) {
+          issues.push({
+            severity: "error",
+            path: relativeMcp,
+            message: `first-party remote OAuth server "${serverName}" must use exact HTTPS URL "${allowedRemoteServer.url}"`,
+          });
+        }
+        if (definition.headers !== undefined) {
+          issues.push({
+            severity: "error",
+            path: relativeMcp,
+            message: `first-party remote OAuth server "${serverName}" must not declare static headers or credentials; authenticate via Acosmi OAuth 2.1`,
+          });
+        }
+        if (definition.command !== undefined || definition.args !== undefined || definition.env !== undefined) {
+          issues.push({
+            severity: "error",
+            path: relativeMcp,
+            message: `first-party remote OAuth server "${serverName}" must not declare stdio command, args, or env`,
+          });
+        }
+        continue;
+      }
 
       if (url !== null || definition.type === "http" || definition.type === "sse") {
         issues.push({ severity: "error", path: relativeMcp, message: `remote/SSE server "${serverName}" is disabled by the emergency MCP safe baseline` });

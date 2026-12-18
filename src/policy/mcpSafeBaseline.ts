@@ -27,9 +27,32 @@ export const MCP_ALLOWED_LOCAL_SERVERS: ReadonlyMap<string, string> = new Map([
   ["crabcode-media-ops", "mediaops"],
 ]);
 
-export const MCP_ALLOWED_PLUGIN_SET: ReadonlySet<string> = new Set(
-  MCP_ALLOWED_LOCAL_SERVERS.keys(),
-);
+export type AllowedRemoteOAuthServer = {
+  readonly serverName: string;
+  readonly type: "http";
+  readonly url: string;
+};
+
+/**
+ * First-party remote OAuth 2.1 Streamable HTTP MCP servers explicitly permitted
+ * alongside MCP_ALLOWED_LOCAL_SERVERS. Every entry must use HTTPS + type "http",
+ * declare zero static headers/secrets, and authenticate via Acosmi OAuth 2.1.
+ */
+export const MCP_ALLOWED_REMOTE_OAUTH_SERVERS: ReadonlyMap<string, AllowedRemoteOAuthServer> = new Map([
+  [
+    "crabcode-media-publisher",
+    {
+      serverName: "crabpublish-hub",
+      type: "http",
+      url: "https://acosmi.com/publish-hub/mcp",
+    },
+  ],
+]);
+
+export const MCP_ALLOWED_PLUGIN_SET: ReadonlySet<string> = new Set([
+  ...MCP_ALLOWED_LOCAL_SERVERS.keys(),
+  ...MCP_ALLOWED_REMOTE_OAUTH_SERVERS.keys(),
+]);
 
 /**
  * Legacy single-sidecar aliases, now pointing to the sole remaining first-party

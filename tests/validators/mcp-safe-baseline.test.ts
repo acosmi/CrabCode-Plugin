@@ -6,6 +6,7 @@ import {
   MCP_ALLOWED_LOCAL_SERVERS,
   MCP_ALLOWED_PLUGIN,
   MCP_ALLOWED_PLUGIN_SET,
+  MCP_ALLOWED_REMOTE_OAUTH_SERVERS,
   MCP_ALLOWED_SERVER,
   MCP_PAUSED_MARKETPLACE_MARKER,
   MCP_PAUSED_PLUGINS,
@@ -83,7 +84,11 @@ type RetiredEntry = {
   reason: string;
 };
 
-const allowedPlugins = [...MCP_ALLOWED_LOCAL_SERVERS.keys()].sort();
+const allowedLocalPlugins = [...MCP_ALLOWED_LOCAL_SERVERS.keys()].sort();
+const allowedPlugins = [
+  ...MCP_ALLOWED_LOCAL_SERVERS.keys(),
+  ...MCP_ALLOWED_REMOTE_OAUTH_SERVERS.keys(),
+].sort();
 const restore = json("docs/audit/evidence/2026-09-12-mcp-restore/restore-inventory.json") as {
   baselineId: string;
   decision: string;
@@ -98,7 +103,7 @@ const hardening = json("docs/audit/evidence/2026-12-18-mcp-hardening/hardening-i
 };
 
 describe("MCP first-party local baseline", () => {
-  test("publishes exactly the allowed bundled local servers and no remote executable", () => {
+  test("publishes exactly the allowed bundled local servers and approved first-party OAuth remote servers", () => {
     const mcpFiles = pluginDirectories()
       .map((name) => `plugins/${name}/.mcp.json`)
       .filter((relative) => existsSync(path.join(root, relative)))
@@ -112,6 +117,16 @@ describe("MCP first-party local baseline", () => {
       const server = servers[serverName];
       expect(server.type ?? "stdio", plugin).toBe("stdio");
       expect(server.url, plugin).toBeUndefined();
+    }
+    for (const [plugin, remote] of MCP_ALLOWED_REMOTE_OAUTH_SERVERS) {
+      const config = json(`plugins/${plugin}/.mcp.json`);
+      const servers = config.mcpServers ?? config;
+      expect(Object.keys(servers), plugin).toEqual([remote.serverName]);
+      const server = servers[remote.serverName];
+      expect(server.type, plugin).toBe("http");
+      expect(server.url, plugin).toBe(remote.url);
+      expect(server.headers, plugin).toBeUndefined();
+      expect(server.command, plugin).toBeUndefined();
     }
   });
 
@@ -136,6 +151,9 @@ describe("MCP first-party local baseline", () => {
     expect(nonEmptyRequired).toEqual(allowedPlugins);
     for (const [plugin, serverName] of MCP_ALLOWED_LOCAL_SERVERS) {
       expect(json(`plugins/${plugin}/.crabcode-plugin/plugin.json`).requiredMcpServers, plugin).toEqual([serverName]);
+    }
+    for (const [plugin, remote] of MCP_ALLOWED_REMOTE_OAUTH_SERVERS) {
+      expect(json(`plugins/${plugin}/.crabcode-plugin/plugin.json`).requiredMcpServers, plugin).toEqual([remote.serverName]);
     }
   });
 
@@ -227,7 +245,7 @@ describe("MCP first-party local baseline", () => {
     expect(restore.decision).toBe("D-0(c)");
     expect(restore.stillPaused).toEqual([...MCP_PAUSED_PLUGINS]);
     expect(hardening.supersedesBaselineId).toBe(MCP_SAFE_BASELINE_ID);
-    expect(hardening.hardened.map((item) => item.pluginId).sort()).toEqual(allowedPlugins);
+    expect(hardening.hardened.map((item) => item.pluginId).sort()).toEqual(allowedLocalPlugins);
 
     const marketplace = json(".crabcode-plugin/marketplace.json");
     for (const entry of restore.restored) {
