@@ -364,11 +364,11 @@ Output: LaTeX-formatted proof. If `pdflatex` is available
 
 Read `references/model_tier_defaults.md` for full details. Summary:
 
-| Model  | Solvers | Verify passes          | Abstain after  | Presentation           |
-| ------ | ------- | ---------------------- | -------------- | ---------------------- |
-| <model-id>  | 8       | 3                      | 2 revise fails | skip                   |
-| <model-id> | 4       | 5                      | 3 revise fails | yes                    |
-| <model-id>   | 3       | 5 + full pattern sweep | 4 revise fails | 2 drafts, pick cleaner |
+| Model Tier | Solvers | Verify passes          | Abstain after  | Presentation           |
+| ---------- | ------- | ---------------------- | -------------- | ---------------------- |
+| `inherit` (fast) | 8       | 3                      | 2 revise fails | skip                   |
+| `planmode` (balanced) | 4       | 5                      | 3 revise fails | yes                    |
+| `best` (deep) | 3       | 5 + full pattern sweep | 4 revise fails | 2 drafts, pick cleaner |
 
 Weaker models: more parallel attempts, faster abstention. Stronger models:
 deeper verification, more presentation effort.

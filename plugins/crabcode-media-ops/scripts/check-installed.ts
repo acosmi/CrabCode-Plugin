@@ -47,7 +47,7 @@ async function installedClient(installRoot: string, env: Record<string, string>)
   const { entry } = await resolveServerEntry(installRoot)
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ['--no-env-file', entry],
+    args: ['--no-install', '--no-env-file', '--cwd', installRoot, entry],
     cwd: installRoot,
     env,
     stderr: 'pipe',
@@ -80,6 +80,42 @@ async function checkInstalledIdentity(installRoot: string): Promise<{ checks: Re
     errors.push(`Anonymous installed MCP check failed: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
     await anonymous?.close().catch(() => undefined)
+  }
+
+  const mcpConfig = JSON.parse(await readFile(join(installRoot, '.mcp.json'), 'utf8')) as {
+    mcpServers?: { mediaops?: { env?: Record<string, string> } }
+  }
+  const deliveredEnv = mcpConfig.mcpServers?.mediaops?.env ?? {}
+  const localEditorialData = await mkdtemp(join(tmpdir(), 'mediaops-installed-local-editorial-'))
+  let localEditorial: Client | null = null
+  try {
+    localEditorial = await installedClient(installRoot, {
+      ...baseEnv,
+      MEDIAOPS_DATA_DIR: localEditorialData,
+      MEDIAOPS_IDENTITY_MODE: deliveredEnv.MEDIAOPS_IDENTITY_MODE ?? 'local-editorial',
+      MEDIAOPS_TRUSTED_PRINCIPAL_ISSUER: deliveredEnv.MEDIAOPS_TRUSTED_PRINCIPAL_ISSUER ?? 'crabcode-local-editorial',
+      MEDIAOPS_TRUSTED_PRINCIPAL_ID: 'installed-local-editor',
+      MEDIAOPS_TRUSTED_PRINCIPAL_NAME: '安装态本地编辑',
+      MEDIAOPS_TRUSTED_PRINCIPAL_ROLES: deliveredEnv.MEDIAOPS_TRUSTED_PRINCIPAL_ROLES ?? '',
+    })
+    const localCap = parseToolEnvelope(await localEditorial.callTool({ name: 'mediaops.capabilities', arguments: {} }))
+    checks.localEditorialDeliveredModeIsVisible = localCap.data?.identity?.mode === 'local_editorial'
+      && localCap.data?.governedCapabilities?.actorPrincipalId === 'installed-local-editor'
+      && localCap.data?.governedCapabilities?.actorIdentityAssurance === 'local_editorial'
+    const localSaved = parseToolEnvelope(await localEditorial.callTool({
+      name: 'mediaops.content.save',
+      arguments: { kind: 'brief', brandId: 'installed-local-editorial', profileVersion: 'v1', stage: 'intake', title: '本地编辑态检查', researchSubject: '本地编辑态检查', bodyMarkdown: '', savedBy: 'spoofed' },
+    }))
+    checks.localEditorialCanWrite = localSaved.status === 'ok'
+    const secondHumanDenied = parseToolEnvelope(await localEditorial.callTool({
+      name: 'mediaops.approval.decide',
+      arguments: { approvalId: '00000000-0000-4000-8000-000000000003', decision: 'approved', note: 'self-approve', decidedBy: 'spoofed' },
+    }))
+    checks.localEditorialWithholdsSecondHumanGate = secondHumanDenied.error?.code === 'AUTHORIZATION_DENIED'
+  } catch (error) {
+    errors.push(`local-editorial installed MCP check failed: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    await localEditorial?.close().catch(() => undefined)
   }
 
   const principalData = await mkdtemp(join(tmpdir(), 'mediaops-installed-principal-'))

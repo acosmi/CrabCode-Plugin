@@ -191,7 +191,7 @@ Database migration from legacy Oracle to PostgreSQL.
 - Greg - stakeholder (sales impact)
 
 ## Context
-$1.2M budget, 6-month timeline. Critical path for Horizon project.
+USD 1.2M budget, 6-month timeline. Critical path for Horizon project.
 ```
 
 **memory/context/company.md:**

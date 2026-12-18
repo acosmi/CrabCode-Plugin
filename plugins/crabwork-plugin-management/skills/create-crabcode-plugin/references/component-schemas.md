@@ -165,7 +165,7 @@ Present findings grouped by severity (Critical, Warning, Info) with:
 ```json
 {
   "type": "prompt",
-  "prompt": "Evaluate whether this file write follows project conventions: $TOOL_INPUT",
+  "prompt": "Evaluate whether this file write follows project conventions: $ARGUMENTS",
   "timeout": 30
 }
 ```
@@ -293,7 +293,7 @@ Some MCP directory entries have no `url` because the endpoint is dynamic. Plugin
 
 ## Commands (Legacy)
 
-> **Prefer `skills/*/SKILL.md` for new plugins.** CrabCode now presents commands and skills as a single "Skills" concept. The `commands/` format still works, but only use it if you specifically need the single-file format with `$ARGUMENTS`/`$1` substitution and inline bash execution.
+> **Prefer `skills/*/SKILL.md` for new plugins.** CrabCode now presents commands and skills as a single "Skills" concept. The `commands/` format still works, but only use it if you specifically need the single-file format with `$ARGUMENTS`/`$0` substitution and inline bash execution.
 
 **Location**: `commands/command-name.md`
 **Format**: Markdown with optional YAML frontmatter
@@ -316,7 +316,7 @@ allowed-tools: Read, Grep, Bash(git:*)
 argument-hint: [file-path]
 ---
 
-Review @$1 for security vulnerabilities including:
+Review @$0 for security vulnerabilities including:
 
 - SQL injection
 - XSS attacks
@@ -329,7 +329,7 @@ Provide specific line numbers, severity ratings, and remediation suggestions.
 ### Key Rules
 
 - Commands are instructions FOR CrabCode, not messages for the user. Write them as directives.
-- `$ARGUMENTS` captures all arguments as a single string; `$1`, `$2`, `$3` capture positional arguments.
+- `$ARGUMENTS` captures all arguments as a single string; `$0`, `$1`, `$2` capture zero-based positional arguments.
 - `@path` syntax includes file contents in the command context.
 - `!` backtick syntax executes bash inline for dynamic context (e.g., `` !`git diff --name-only` ``).
 - Use `${CRABCODE_PLUGIN_ROOT}` to reference plugin files portably.
@@ -343,8 +343,8 @@ allowed-tools: Read, Write, Edit, Bash(git:*)
 # Bash with specific commands only
 allowed-tools: Bash(npm:*), Read
 
-# MCP tools (specific)
-allowed-tools: ["mcp__plugin_name_server__tool_name"]
+# MCP tools (specific — copy the exact hashed prefix shown by /mcp)
+allowed-tools: ["mcp__p_<24-hex-hash>__tool_name"]
 ```
 
 ## CONNECTORS.md

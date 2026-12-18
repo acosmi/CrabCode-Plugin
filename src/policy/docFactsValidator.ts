@@ -34,7 +34,16 @@ export type DocFactsIssue = {
 };
 
 /** Plugins whose documentation has been audited and must stay clean. */
-const STRICT_PLUGINS = new Set(["plugin-dev", "agent-sdk-dev"]);
+const STRICT_PLUGINS = new Set([
+  "plugin-dev",
+  "agent-sdk-dev",
+  "crabwork-productivity",
+  "crabwork-plugin-management",
+  "code-review",
+  "math-olympiad",
+  "skill-creator",
+  "crabcode-example-plugin",
+]);
 
 const WALK_SKIP_DIRS = new Set(["node_modules", "dist", "coverage", ".git", "vendor"]);
 const CHECKED_EXTENSIONS = new Set([".md", ".sh", ".json"]);
@@ -144,7 +153,7 @@ const EVENT_LIST_PATTERN = /(?:Available|Supported|Commonly used|Valid) events\*
  */
 const HOOK_CONFIG_KEY_PATTERN = /"([A-Z][A-Za-z]+)"\s*:\s*[[{]/g;
 
-const PLUGIN_COMMAND_PATTERN = /\/plugin\s+([a-z-]+)(?:\s+([a-z-]+))?/g;
+const PLUGIN_COMMAND_PATTERN = /(?<![A-Za-z0-9_.-])\/plugin\s+([a-z-]+)(?:\s+([a-z-]+))?/g;
 
 /**
  * Positional arguments in a command body are zero-based: substituteArguments

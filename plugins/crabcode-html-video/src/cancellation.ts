@@ -7,7 +7,11 @@ export function boundedWallTimeoutMs(
   fallback: number,
   maximum = 30 * 60_000,
 ): number {
-  const configured = Number(process.env[envName] || '')
+  const fallbackEnvName = envName.startsWith('CRABCODE_')
+    ? `WROKCODE_${envName.slice('CRABCODE_'.length)}`
+    : null
+  const raw = process.env[envName] || (fallbackEnvName ? process.env[fallbackEnvName] : undefined) || ''
+  const configured = Number(raw)
   if (!Number.isFinite(configured) || configured <= 0) return fallback
   return Math.min(Math.floor(configured), maximum)
 }

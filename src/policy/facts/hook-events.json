@@ -8,13 +8,13 @@
     "event name, which is the exact defect this file exists to prevent.",
     "",
     "Source: src/entrypoints/sdk/coreTypes.ts :: HOOK_EVENTS",
-    "Product commit: 4c2635a95b8eb611c0cc9c241a263c6f9cfd1050",
-    "That file last changed in 8bc672b07 (2026-07-18).",
-    "Exported: 2026-08-15"
+    "Product commit: 9c330b5a7e3313443e880b498aa28f4574ed00ae",
+    "Verified unchanged since 8bc672b07 (2026-07-18).",
+    "Exported: 2026-12-18"
   ],
   "source": "src/entrypoints/sdk/coreTypes.ts::HOOK_EVENTS",
-  "sourceCommit": "4c2635a95b8eb611c0cc9c241a263c6f9cfd1050",
-  "exportedOn": "2026-08-15",
+  "sourceCommit": "9c330b5a7e3313443e880b498aa28f4574ed00ae",
+  "exportedOn": "2026-12-18",
   "events": [
     "PreToolUse",
     "PostToolUse",

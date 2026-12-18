@@ -1,6 +1,8 @@
 {
-  "schemaVersion": 1,
-  "sourceRepository": "https://github.com/acosmi/crabcode-html-video",
+  "schemaVersion": 2,
+  "sourceRepository": "https://github.com/acosmi/cloud-agent",
+  "sourceSubpath": "crabcode-html-video",
+  "legacySourceRepository": "https://github.com/acosmi/crabcode-html-video",
   "sourceCommit": "7152b959c77c80b8b369aaff268e93771efbf73f",
   "sourcePaths": [
     "packages/content-graph",
@@ -8,7 +10,7 @@
     "packages/multi-segment"
   ],
   "syncDirection": "source-to-plugin",
-  "policy": "The engine repository is the canonical source. Sync through a reviewed script or release artifact and fail CI on unrecorded drift; never hand-rsync silently.",
+  "policy": "The engine repository (acosmi/cloud-agent/crabcode-html-video) is the canonical source. Sync through a reviewed script or release artifact and fail CI on unrecorded drift; never hand-rsync silently.",
   "pluginLocalPatches": [
     "default in-process producer strategy",
     "parsed-DOM/CSP authored HTML policy and CSS-only contract",
@@ -17,6 +19,38 @@
     "MCP cancellation, wall timeouts, render slots and atomic no-clobber output publication",
     "Hyperframes 0.7.46 HFMASK workaround by externalizing trusted CSS",
     "pinned Puppeteer-compatible browser installer without npx",
-    "audio pad/trim duration preservation and private concat temp files"
-  ]
+    "audio pad/trim duration preservation and private concat temp files",
+    "F2: absolute PATH ffmpeg/ffprobe resolution and removal of undeclared ffprobe-static probe",
+    "F15: Windows .exe and system Chrome discovery plus pinned version verification on cache hit",
+    "F17: pinned Google 150.0.7871.24 SHA-256 and byteLength archive verification via loopback HTTP before extraction",
+    "F17: SSRF BlockList, IPv4-mapped IPv6 unwrapping, single DNS lookup and pinned numeric-IP dialer for remote producer"
+  ],
+  "vendoredFiles": {
+    "packages/content-graph/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "packages/content-graph/NOTICE.md": "6c97769d1af2b0c17fe0e7b6f3930b392f0ee980c2fdbfc14a9e2977ab0af764",
+    "packages/content-graph/package.json": "9f6634e3abe15b03a7b44335a7e2ea8e389a12ea5b9f7026eeb023a4e9b17136",
+    "packages/content-graph/src/index.test.ts": "3080043a2d17d3515ad972844665fa891f439b3bb88ecdaa011fe5a89d03d100",
+    "packages/content-graph/src/index.ts": "c248bc1fc557fcb6584e53c06a9fb3d9de6a6ee0dff3f9f42ee07beaec972562",
+    "packages/content-graph/tsconfig.json": "4ff3c3ff7b881a8901ce304478be85ee8d38d5b680d50cd740d3b794da7d8383",
+    "packages/multi-segment/package.json": "5c00ec03019c1686819d1cc13bd0b633570633314d8a3fbc2ff9673b5e747c7f",
+    "packages/multi-segment/src/browser.test.ts": "1e19d207a9c46b8fee4eba5bd4665988db9e209cab8cd2fba4598baa387b2aaf",
+    "packages/multi-segment/src/browser.ts": "760314020bbad2890ae37a5ba7b72509c116aba9f48baaf86e6663fec0f09302",
+    "packages/multi-segment/src/ffmpeg.test.ts": "28a3a1a17e8aadc1844b131c71e59d0e8aa53eba383e2d59dd2bfd7f30c1c636",
+    "packages/multi-segment/src/ffmpeg.ts": "208d617951a87588d0402989478a3a71ca2d8d1c8a8c2d88bd92d5d05b6e67b1",
+    "packages/multi-segment/src/hfRender.test.ts": "db46eace7ca285d49ae2a2f763cb6cf39968cfa438af43c68da2b4f5e98f5192",
+    "packages/multi-segment/src/hfRender.ts": "cc19a0590de3b3b0b6a6721b884e9b65f17289df93704c79821d14bc4eca900d",
+    "packages/multi-segment/src/index.ts": "df525ef0916396fa08a7e3dc57290af63ea4e07a6beab4d778a5137332b7493f",
+    "packages/multi-segment/src/probeTimeout.ts": "ba5f459f70465a04a6f779566a8cc98ef62839eef71e37cacfc4b37cde753fc3",
+    "packages/multi-segment/src/producerClient.test.ts": "a71cffdc2d6373fa7b7d949c09a43dd95fe689ab7ea068e134e258eff0fc7596",
+    "packages/multi-segment/src/producerClient.ts": "608761d8b746feee3531902434ac3923cd9b14c934a4c938c74e6a83f216527a",
+    "packages/multi-segment/src/render.ts": "149733555353b8af8bdab4d00d7ba9103faa6ca9654cd280d968473a53e5e0e6",
+    "packages/multi-segment/src/safePath.test.ts": "eeac75bfa2d1e8903e8d9fe5ff4b8dff8f688b6eb43e475b78e0e8838d44c46f",
+    "packages/multi-segment/src/safePath.ts": "dbbf9f1ef205344982295ec1e8534ac32ffb8c95a7de34f8172cea7c767a2633",
+    "packages/multi-segment/tsconfig.json": "4ff3c3ff7b881a8901ce304478be85ee8d38d5b680d50cd740d3b794da7d8383",
+    "packages/seek-shim/package.json": "ea0e830570d89ee1a8a3e1461a06b3c997350732f89d97b2a368872544851303",
+    "packages/seek-shim/src/css-tree-subpaths.d.ts": "fc3e49c2ff974c0ee8d213ae9e0215a50ffc3b3528eadfb52103cfc17129ec90",
+    "packages/seek-shim/src/index.test.ts": "99e9d157c5089ac00cef8eb49bff48cbfae2f8ab35d8fee6ba69f442d6b5251f",
+    "packages/seek-shim/src/index.ts": "b1d35ada296140e3f1d6e3f3bfbbd9d83afa7bf2f0103d4a24f131b836fd9091",
+    "packages/seek-shim/tsconfig.json": "4ff3c3ff7b881a8901ce304478be85ee8d38d5b680d50cd740d3b794da7d8383"
+  }
 }

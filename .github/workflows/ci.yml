@@ -45,9 +45,32 @@ jobs:
       - run: bun run build
       - run: bun run lint:brand
       - run: bun run scripts/lint-brand.ts dist
+      - name: Scan all shipped plugin dist bundles with brand guard (F19)
+        run: |
+          set -euo pipefail
+          for bundle in \
+            plugins/crabcode-media-ops/dist/server.js \
+            plugins/crabcode-html-video/dist/bootstrap.js \
+            plugins/crabcode-html-video/dist/hyperframe.runtime.iife.js \
+            plugins/crabcode-html-video/dist/hyperframe.manifest.json \
+            plugins/crabcopyright-cn/dist/source-core.js \
+            plugins/crabcode-office-suite/dist/cli.js \
+            plugins/crabcode-setup/dist/cli.js; do
+            bun run scripts/lint-brand.ts "${bundle}"
+          done
+          # html-video dist/server.js bundles third-party XML encoder, audio codec, and font payloads;
+          # use --bundle (word-boundary + base64 font stripping) so all 11 brandGuard terms remain enforced.
+          bun run scripts/lint-brand.ts --bundle plugins/crabcode-html-video/dist/server.js
       - run: bun run validate
-      - name: Verify media-ops standalone bundle is committed
-        run: git ls-files --error-unmatch plugins/crabcode-media-ops/dist/server.js
+      - name: Verify crabcode-setup prebuilt bundle freshness and cold start (F18)
+        working-directory: plugins/crabcode-setup
+        run: bun run check:distribution
+      - name: Verify shipped standalone bundles are committed
+        run: >-
+          git ls-files --error-unmatch
+          plugins/crabcode-media-ops/dist/server.js
+          plugins/crabcode-setup/dist/cli.js
+          plugins/crabcode-office-suite/dist/cli.js
 
   crabcopyright-plugin:
     runs-on: ${{ matrix.os }}
@@ -63,7 +86,7 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-latest
+          - ubuntu-24.04
           - macos-latest
         python-version:
           - "3.9"
@@ -107,7 +130,7 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-latest
+          - ubuntu-24.04
           - macos-latest
         python-version:
           - "3.9"
@@ -208,6 +231,7 @@ jobs:
       - run: bun run build:mcp
       - run: bun test ./tests ./packages
       - run: bun run check:distribution
+      - run: bun run verify:vendor
       - name: Verify committed standalone bundle is complete and current
         run: |
           git ls-files --error-unmatch dist/bootstrap.js dist/server.js dist/hyperframe.manifest.json dist/hyperframe.runtime.iife.js
@@ -293,3 +317,74 @@ jobs:
           name: media-publisher-browser-evidence
           path: plugins/crabcode-media-publisher/test-results
           if-no-files-found: ignore
+
+  crablaw-plugin:
+    runs-on: ubuntu-24.04
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.9"
+          - "3.13"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.11
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - run: bun install --frozen-lockfile
+      - name: Byte-compile crablaw-cn matter-core Python scripts
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/crablaw-pycache
+        run: |
+          set -euo pipefail
+          python --version
+          python -m py_compile plugins/crablaw-cn/matter-core/scripts/*.py
+      - run: bun run lint:crablaw-registry
+      - run: bun test ./tests/crablaw-cn/
+
+  active-plugins:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.11
+
+      - name: Typecheck and test active Bun plugins and channel bridges (F11)
+        run: |
+          set -euo pipefail
+          for dir in \
+            plugins/crabcode-office-suite \
+            plugins/hookify \
+            plugins/ralph-loop \
+            plugins/security-guidance \
+            plugins/explanatory-output-style \
+            plugins/learning-output-style \
+            plugins/discord \
+            plugins/telegram \
+            plugins/imessage \
+            plugins/fakechat; do
+            echo "::group::${dir}"
+            (
+              cd "${dir}"
+              bun install --frozen-lockfile
+              bun run typecheck
+              bun test
+            )
+            echo "::endgroup::"
+          done
+      - name: Verify crabcode-office-suite distribution bundle (F18)
+        working-directory: plugins/crabcode-office-suite
+        run: bun run check:distribution

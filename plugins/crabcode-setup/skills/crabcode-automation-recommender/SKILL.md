@@ -1,7 +1,7 @@
 ---
 name: crabcode-automation-recommender
 description: Analyze a codebase and recommend CrabCode automations such as hooks, agents, skills, plugins, and MCP servers. Use when the user asks for automation recommendations, wants to improve a CrabCode setup, asks how to first configure CrabCode for a project, or wants to know which CrabCode features would help.
-allowed-tools: Read, Glob, Grep, Bash(node ${CRABCODE_PLUGIN_ROOT}/dist/cli.js:*), Bash(bun --cwd=${CRABCODE_PLUGIN_ROOT} run analyze:*)
+allowed-tools: Read, Glob, Grep, Bash(node "${CRABCODE_PLUGIN_ROOT}/dist/cli.js":*)
 ---
 
 # CrabCode Automation Recommender
@@ -12,25 +12,19 @@ This skill is read-only. It may inspect files and run read-only discovery comman
 
 ## Preferred Workflow
 
-1. Run the local analyzer when available:
+1. Run the bundled self-contained analyzer CLI:
 
 ```bash
 node "${CRABCODE_PLUGIN_ROOT}/dist/cli.js" --cwd "$PWD" --format markdown
 ```
 
-If the built CLI is unavailable during local development, run the source entrypoint:
-
-```bash
-bun --cwd="${CRABCODE_PLUGIN_ROOT}" run analyze -- --cwd "$PWD" --format markdown
-```
-
 2. Use the analyzer report as evidence for the final answer.
-3. If the analyzer is unavailable, gather equivalent read-only context with `ls`, `find`, `rg`, `git status`, and selected file reads.
+3. If Node.js is unavailable in the current shell, gather equivalent read-only context with `ls`, `find`, `rg`, `git status`, and selected file reads.
 4. Recommend only the highest-impact items. Keep each category to one or two suggestions unless the user asks for more.
 
 ## Recommendation Categories
 
-- MCP servers for external tools, browser automation, documentation, repositories, and databases.
+- MCP servers for external tools, browser automation, documentation, repositories, and databases (verify marketplace connector availability first; paused connectors must not be treated as active).
 - Skills for repeatable project-specific workflows.
 - Hooks for type checks, linting, tests, formatting, and sensitive-file guards.
 - Agents for focused review, repository exploration, security, performance, accessibility, and tests.

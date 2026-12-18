@@ -25,3 +25,9 @@ vendor/
 !plugins/crabcopyright-cn/docs/
 !plugins/crabcopyright-cn/docs/legal/
 !plugins/crabcopyright-cn/docs/legal/**
+
+# crabcode-setup and crabcode-office-suite ship prebuilt self-contained CLI bundles (F18).
+!plugins/crabcode-setup/dist/
+!plugins/crabcode-setup/dist/cli.js
+!plugins/crabcode-office-suite/dist/
+!plugins/crabcode-office-suite/dist/cli.js

@@ -1,7 +1,11 @@
 let activeRenders = 0
 
 function maxConcurrentRenders(): number {
-  const configured = Number(process.env.CRABCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS || 1)
+  const configured = Number(
+    process.env.CRABCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS ||
+      process.env.WROKCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS ||
+      1,
+  )
   if (!Number.isFinite(configured) || configured < 1) return 1
   return Math.min(4, Math.floor(configured))
 }

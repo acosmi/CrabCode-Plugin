@@ -35,5 +35,34 @@ describe('manual CI trigger policy', () => {
     )
     expect(workflow).toContain('actions/workflows/ci.yml/runs?branch=main&per_page=100')
     expect(workflow).not.toContain('actions/workflows/ci.yml/runs?branch=main&event=push')
+    expect(workflow).toContain('${{ github.repository }}')
+    expect(workflow).toContain('vars.MIRROR_BASE')
+    expect(workflow).toContain('vars.MIRROR_PLUGIN_SUBDIR')
+  })
+
+  test('keeps publish-to-cn-mirror gated on green main CI, deterministic zip, idempotency, and dual-repo safety (F13/F14)', () => {
+    const publish = readFileSync(
+      join(root, '.github', 'workflows', 'publish-to-cn-mirror.yml'),
+      'utf8',
+    )
+    expect(topLevelTriggerLines(publish)).toEqual(['workflow_dispatch: {}'])
+    expect(publish).toContain('actions: read')
+    expect(publish).toContain('actions/workflows/ci.yml/runs?branch=main&per_page=100')
+    expect(publish).toContain('SOURCE_DATE_EPOCH')
+    expect(publish).toContain('zip -X -y -@')
+    expect(publish).toContain('skip_zip_upload')
+    expect(publish).toContain('vars.MIRROR_PLUGIN_SUBDIR')
+    expect(publish).toContain('marketplace.json.sha256')
+  })
+
+  test('pins Python 3.9 CI jobs to ubuntu-24.04 and covers crablaw-cn, active plugins, and dist brand scans (CI-01/F9/F11/F19)', () => {
+    const ci = readFileSync(join(root, '.github', 'workflows', 'ci.yml'), 'utf8')
+    expect(ci).toContain('ubuntu-24.04')
+    expect(ci).toContain('crablaw-plugin:')
+    expect(ci).toContain('active-plugins:')
+    expect(ci).toContain('bun run verify:vendor')
+    expect(ci).toContain('plugins/crabcode-media-ops/dist/server.js')
+    expect(ci).toContain('plugins/crabcode-setup/dist/cli.js')
+    expect(ci).toContain('plugins/crabcode-office-suite/dist/cli.js')
   })
 })

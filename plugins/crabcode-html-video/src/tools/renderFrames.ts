@@ -1,10 +1,10 @@
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import {
   renderMultiSegment,
   resolveBrowserPath,
-  resolveFfmpegPath,
+  resolveFfmpegPathDetailed,
   validateProducerBaseUrl,
 } from '@crabcode/multi-segment'
 import { ok, fail, type Envelope } from '../envelope.ts'
@@ -61,11 +61,13 @@ export async function handler(raw: unknown, context: ToolContext = {}): Promise<
 
   const outputPath = safeOutputPath(args.outputName)
 
-  const remoteMode = process.env.CRABCODE_HTML_VIDEO_RENDER_MODE === 'remote'
+  const remoteMode =
+    (process.env.CRABCODE_HTML_VIDEO_RENDER_MODE || process.env.WROKCODE_HTML_VIDEO_RENDER_MODE) === 'remote'
   const producerHeaders = producerRequestHeaders()
   let producerUrl: string | undefined
   if (remoteMode) {
-    const configured = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL
+    const configured =
+      process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || process.env.WROKCODE_HTML_VIDEO_PRODUCER_URL
     if (!configured) return fail('producer_unavailable', 'remote mode requires CRABCODE_HTML_VIDEO_PRODUCER_URL')
     try {
       producerUrl = validateProducerBaseUrl(configured)
@@ -81,7 +83,10 @@ export async function handler(raw: unknown, context: ToolContext = {}): Promise<
     if (!browser.path) return fail('browser_unavailable', 'local render requires a browser; run doctor first')
     process.env.HYPERFRAMES_BROWSER_PATH = browser.path
     process.env.PRODUCER_HEADLESS_SHELL_PATH = browser.path
-    process.env.HYPERFRAMES_FFMPEG_PATH = resolveFfmpegPath()
+    const resolvedFfmpeg = resolveFfmpegPathDetailed()
+    if (resolvedFfmpeg.probe?.ok && isAbsolute(resolvedFfmpeg.path)) {
+      process.env.HYPERFRAMES_FFMPEG_PATH = resolvedFfmpeg.path
+    }
   }
 
   const releaseSlot = tryAcquireRenderSlot()

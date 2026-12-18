@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun ${CRABCODE_PLUGIN_ROOT}/src/hooks/preToolUse.ts",
+            "command": "bun --no-install --no-env-file --config=\"${CRABCODE_PLUGIN_ROOT}/bunfig.toml\" \"${CRABCODE_PLUGIN_ROOT}/src/hooks/preToolUse.ts\"",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun ${CRABCODE_PLUGIN_ROOT}/src/hooks/postToolUse.ts",
+            "command": "bun --no-install --no-env-file --config=\"${CRABCODE_PLUGIN_ROOT}/bunfig.toml\" \"${CRABCODE_PLUGIN_ROOT}/src/hooks/postToolUse.ts\"",
             "timeout": 10
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun ${CRABCODE_PLUGIN_ROOT}/src/hooks/stop.ts",
+            "command": "bun --no-install --no-env-file --config=\"${CRABCODE_PLUGIN_ROOT}/bunfig.toml\" \"${CRABCODE_PLUGIN_ROOT}/src/hooks/stop.ts\"",
             "timeout": 10
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun ${CRABCODE_PLUGIN_ROOT}/src/hooks/userPromptSubmit.ts",
+            "command": "bun --no-install --no-env-file --config=\"${CRABCODE_PLUGIN_ROOT}/bunfig.toml\" \"${CRABCODE_PLUGIN_ROOT}/src/hooks/userPromptSubmit.ts\"",
             "timeout": 10
           }
         ]

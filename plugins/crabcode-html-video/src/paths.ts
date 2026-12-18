@@ -14,13 +14,15 @@ function privateDir(path: string): string {
 }
 
 export function pluginRoot(): string {
-  return process.env.CRABCODE_PLUGIN_ROOT || process.cwd()
+  return process.env.CRABCODE_PLUGIN_ROOT || process.env.WROKCODE_PLUGIN_ROOT || process.cwd()
 }
 
 export function pluginData(): string {
   const d =
     process.env.CRABCODE_PLUGIN_DATA ||
+    process.env.WROKCODE_PLUGIN_DATA ||
     process.env.CRABCODE_HTML_VIDEO_DATA ||
+    process.env.WROKCODE_HTML_VIDEO_DATA ||
     join(pluginRoot(), '.data')
   return privateDir(d)
 }
@@ -55,7 +57,11 @@ export function safeWorkFile(name: string, extension: 'html' | 'mp4'): string {
 }
 
 export function allowedAudioRoots(): string[] {
-  const configured = (process.env.CRABCODE_HTML_VIDEO_AUDIO_ROOTS || '')
+  const configured = (
+    process.env.CRABCODE_HTML_VIDEO_AUDIO_ROOTS ||
+    process.env.WROKCODE_HTML_VIDEO_AUDIO_ROOTS ||
+    ''
+  )
     .split(delimiter)
     .map((root) => root.trim())
     .filter(Boolean)

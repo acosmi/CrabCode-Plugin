@@ -253580,7 +253580,7 @@ import { join as join59 } from "path";
 // package.json
 var package_default = {
   name: "crabcode-html-video-mcp",
-  version: "0.1.3",
+  version: "0.1.4",
   license: "Apache-2.0",
   type: "module",
   bin: "./dist/bootstrap.js",
@@ -253588,10 +253588,11 @@ var package_default = {
   scripts: {
     "build:mcp": "bun scripts/build-mcp.ts",
     "check:distribution": "bun scripts/check-distribution.ts",
-    start: "bun --no-env-file dist/bootstrap.js",
+    "verify:vendor": "bun scripts/verify-vendor-source.ts",
+    start: "bun --no-install --no-env-file dist/bootstrap.js",
     typecheck: "tsc -p tsconfig.json && tsc -p packages/content-graph/tsconfig.json && tsc -p packages/seek-shim/tsconfig.json && tsc -p packages/multi-segment/tsconfig.json",
     test: "bun run build:mcp && bun test ./tests ./packages",
-    validate: "bun run typecheck && bun run test && bun run check:distribution && bun src/doctor-cli.ts --check-only"
+    validate: "bun run typecheck && bun run test && bun run check:distribution && bun run verify:vendor && bun --no-install --no-env-file src/doctor-cli.ts --check-only"
   },
   dependencies: {
     "@crabcode/content-graph": "file:./packages/content-graph",
@@ -254014,7 +254015,7 @@ async function handler5(raw) {
 
 // src/tools/renderFrames.ts
 init_src4();
-import { join as join57 } from "path";
+import { isAbsolute as isAbsolute8, join as join57 } from "path";
 import { existsSync as existsSync40 } from "fs";
 import { randomUUID as randomUUID5 } from "crypto";
 
@@ -254031,10 +254032,10 @@ function privateDir(path16) {
   return path16;
 }
 function pluginRoot() {
-  return process.env.CRABCODE_PLUGIN_ROOT || process.cwd();
+  return process.env.CRABCODE_PLUGIN_ROOT || process.env.WROKCODE_PLUGIN_ROOT || process.cwd();
 }
 function pluginData() {
-  const d = process.env.CRABCODE_PLUGIN_DATA || process.env.CRABCODE_HTML_VIDEO_DATA || join56(pluginRoot(), ".data");
+  const d = process.env.CRABCODE_PLUGIN_DATA || process.env.WROKCODE_PLUGIN_DATA || process.env.CRABCODE_HTML_VIDEO_DATA || process.env.WROKCODE_HTML_VIDEO_DATA || join56(pluginRoot(), ".data");
   return privateDir(d);
 }
 function browsersDir() {
@@ -254061,7 +254062,7 @@ function safeWorkFile(name52, extension) {
   });
 }
 function allowedAudioRoots() {
-  const configured = (process.env.CRABCODE_HTML_VIDEO_AUDIO_ROOTS || "").split(delimiter3).map((root2) => root2.trim()).filter(Boolean);
+  const configured = (process.env.CRABCODE_HTML_VIDEO_AUDIO_ROOTS || process.env.WROKCODE_HTML_VIDEO_AUDIO_ROOTS || "").split(delimiter3).map((root2) => root2.trim()).filter(Boolean);
   return [inputsDir(), ...configured];
 }
 function resolveAllowedAudioPath(filePath) {
@@ -254094,12 +254095,14 @@ function producerRequestHeaders() {
   return token ? { authorization: `Bearer ${token}` } : undefined;
 }
 function resolveProducerToken() {
-  return (process.env.CRABCODE_HTML_VIDEO_PRODUCER_TOKEN || process.env.CRABCODE_HTML_VIDEO_WORKER_TOKEN || process.env.HTML_VIDEO_WORKER_TOKEN || "").trim();
+  return (process.env.CRABCODE_HTML_VIDEO_PRODUCER_TOKEN || process.env.WROKCODE_HTML_VIDEO_PRODUCER_TOKEN || process.env.CRABCODE_HTML_VIDEO_WORKER_TOKEN || process.env.WROKCODE_HTML_VIDEO_WORKER_TOKEN || process.env.HTML_VIDEO_WORKER_TOKEN || "").trim();
 }
 
 // src/cancellation.ts
 function boundedWallTimeoutMs(envName, fallback, maximum = 30 * 60000) {
-  const configured = Number(process.env[envName] || "");
+  const fallbackEnvName = envName.startsWith("CRABCODE_") ? `WROKCODE_${envName.slice("CRABCODE_".length)}` : null;
+  const raw2 = process.env[envName] || (fallbackEnvName ? process.env[fallbackEnvName] : undefined) || "";
+  const configured = Number(raw2);
   if (!Number.isFinite(configured) || configured <= 0)
     return fallback;
   return Math.min(Math.floor(configured), maximum);
@@ -254124,7 +254127,7 @@ function renderCancellation(parent, timeoutMs) {
 // src/renderSlots.ts
 var activeRenders = 0;
 function maxConcurrentRenders() {
-  const configured = Number(process.env.CRABCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS || 1);
+  const configured = Number(process.env.CRABCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS || process.env.WROKCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS || 1);
   if (!Number.isFinite(configured) || configured < 1)
     return 1;
   return Math.min(4, Math.floor(configured));
@@ -254173,11 +254176,11 @@ async function handler7(raw2, context3 = {}) {
     }
   }
   const outputPath = safeOutputPath(args.outputName);
-  const remoteMode = process.env.CRABCODE_HTML_VIDEO_RENDER_MODE === "remote";
+  const remoteMode = (process.env.CRABCODE_HTML_VIDEO_RENDER_MODE || process.env.WROKCODE_HTML_VIDEO_RENDER_MODE) === "remote";
   const producerHeaders = producerRequestHeaders();
   let producerUrl;
   if (remoteMode) {
-    const configured = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL;
+    const configured = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || process.env.WROKCODE_HTML_VIDEO_PRODUCER_URL;
     if (!configured)
       return fail("producer_unavailable", "remote mode requires CRABCODE_HTML_VIDEO_PRODUCER_URL");
     try {
@@ -254195,7 +254198,10 @@ async function handler7(raw2, context3 = {}) {
       return fail("browser_unavailable", "local render requires a browser; run doctor first");
     process.env.HYPERFRAMES_BROWSER_PATH = browser.path;
     process.env.PRODUCER_HEADLESS_SHELL_PATH = browser.path;
-    process.env.HYPERFRAMES_FFMPEG_PATH = resolveFfmpegPath();
+    const resolvedFfmpeg = resolveFfmpegPathDetailed();
+    if (resolvedFfmpeg.probe?.ok && isAbsolute8(resolvedFfmpeg.path)) {
+      process.env.HYPERFRAMES_FFMPEG_PATH = resolvedFfmpeg.path;
+    }
   }
   const releaseSlot = tryAcquireRenderSlot();
   if (!releaseSlot)
@@ -254244,7 +254250,7 @@ async function handler7(raw2, context3 = {}) {
 init_src4();
 import { createHash as createHash9 } from "crypto";
 import { existsSync as existsSync41, readFileSync as readFileSync20 } from "fs";
-import { basename as basename8, dirname as dirname25, join as join58, resolve as resolve26 } from "path";
+import { basename as basename8, dirname as dirname25, isAbsolute as isAbsolute10, join as join58, resolve as resolve26 } from "path";
 
 // src/environmentIsolation.ts
 var RUNTIME_ENVIRONMENT_NAMES = [
@@ -254281,12 +254287,20 @@ var RUNTIME_ENVIRONMENT_NAMES = [
   "PATHEXT",
   "USERPROFILE",
   "LOCALAPPDATA",
+  "APPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
   "XDG_CACHE_HOME",
   "XDG_CONFIG_HOME",
   "XDG_RUNTIME_DIR",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
-  "NODE_EXTRA_CA_CERTS"
+  "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY"
 ];
 var HTML_VIDEO_CONFIGURATION_NAMES = [
   "CRABCODE_PLUGIN_ROOT",
@@ -254298,9 +254312,23 @@ var HTML_VIDEO_CONFIGURATION_NAMES = [
   "CRABCODE_HTML_VIDEO_WALL_TIMEOUT_MS",
   "CRABCODE_HTML_VIDEO_RENDER_MODE",
   "CRABCODE_HTML_VIDEO_PRODUCER_URL",
+  "CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER",
   "CRABCODE_CHROME_MIRROR",
   "CRABCODE_FFMPEG_PATH",
   "CRABCODE_FFPROBE_PATH",
+  "WROKCODE_PLUGIN_ROOT",
+  "WROKCODE_PLUGIN_DATA",
+  "WROKCODE_HTML_VIDEO_DATA",
+  "WROKCODE_HTML_VIDEO_AUDIO_ROOTS",
+  "WROKCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS",
+  "WROKCODE_HTML_VIDEO_PREVIEW_TIMEOUT_MS",
+  "WROKCODE_HTML_VIDEO_WALL_TIMEOUT_MS",
+  "WROKCODE_HTML_VIDEO_RENDER_MODE",
+  "WROKCODE_HTML_VIDEO_PRODUCER_URL",
+  "WROKCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER",
+  "WROKCODE_CHROME_MIRROR",
+  "WROKCODE_FFMPEG_PATH",
+  "WROKCODE_FFPROBE_PATH",
   "HYPERFRAMES_BROWSER_PATH",
   "HYPERFRAMES_FFMPEG_PATH",
   "HYPERFRAMES_FFPROBE_PATH",
@@ -254324,15 +254352,15 @@ var HTML_VIDEO_CONFIGURATION_NAMES = [
 var WORKER_TOKEN_ENVIRONMENT_NAMES = [
   "CRABCODE_HTML_VIDEO_PRODUCER_TOKEN",
   "CRABCODE_HTML_VIDEO_WORKER_TOKEN",
+  "WROKCODE_HTML_VIDEO_PRODUCER_TOKEN",
+  "WROKCODE_HTML_VIDEO_WORKER_TOKEN",
   "HTML_VIDEO_WORKER_TOKEN"
 ];
 var SIDECAR_ENVIRONMENT_MARKER = "CRABCODE_HTML_VIDEO_ENV_SANITIZED";
-var exactAllowedNames = new Set([
-  ...RUNTIME_ENVIRONMENT_NAMES,
-  ...HTML_VIDEO_CONFIGURATION_NAMES,
-  ...WORKER_TOKEN_ENVIRONMENT_NAMES
-]);
+var runtimeUpperNames = new Set(RUNTIME_ENVIRONMENT_NAMES);
+var exactConfigNames = new Set(HTML_VIDEO_CONFIGURATION_NAMES);
 var exactWorkerTokenNames = new Set(WORKER_TOKEN_ENVIRONMENT_NAMES);
+var proxyUrlUpperNames = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]);
 var CREDENTIAL_SHAPED_NAME = /(?:^|_)(?:API_?KEY|ACCESS_?KEY(?:_ID)?|KEY(?:_ID)?|SECRET(?:_?ACCESS)?(?:_?KEY)?|PRIVATE_?KEY|CLIENT_?SECRET|PASSWORD|PASSWD|AUTH_?TOKEN|SESSION_?TOKEN|BEARER|CREDENTIALS?)(?:$|_)/i;
 function isCredentialShapedEnvironmentName(name53) {
   return CREDENTIAL_SHAPED_NAME.test(name53) || /(?:^|_)TOKEN(?:$|_)/i.test(name53);
@@ -254342,10 +254370,25 @@ function isAllowedSidecarEnvironmentName(name53) {
     return true;
   if (isCredentialShapedEnvironmentName(name53))
     return false;
-  return exactAllowedNames.has(name53);
+  if (exactConfigNames.has(name53))
+    return true;
+  return runtimeUpperNames.has(name53.toUpperCase());
+}
+function proxyValueHasEmbeddedCredentials(name53, value) {
+  if (!proxyUrlUpperNames.has(name53.toUpperCase()))
+    return false;
+  const trimmed = value.trim();
+  if (!trimmed)
+    return false;
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return trimmed.includes("@");
+  }
 }
 function sanitizeSidecarEnvironment(environment3) {
-  const allowedEntries = Object.entries(environment3).filter(([name53, value]) => value !== undefined && isAllowedSidecarEnvironmentName(name53));
+  const allowedEntries = Object.entries(environment3).filter(([name53, value]) => value !== undefined && isAllowedSidecarEnvironmentName(name53) && !proxyValueHasEmbeddedCredentials(name53, value));
   for (const name53 of Object.keys(environment3))
     delete environment3[name53];
   for (const [name53, value] of allowedEntries)
@@ -254356,7 +254399,7 @@ function unexpectedCredentialEnvironmentNames(environment3 = process.env) {
   return Object.keys(environment3).filter((name53) => isCredentialShapedEnvironmentName(name53) && !exactWorkerTokenNames.has(name53)).sort();
 }
 function unexpectedSidecarEnvironmentNames(environment3 = process.env) {
-  return Object.keys(environment3).filter((name53) => name53 !== SIDECAR_ENVIRONMENT_MARKER && name53 !== "PRODUCER_HYPERFRAME_MANIFEST_PATH" && !isAllowedSidecarEnvironmentName(name53)).sort();
+  return Object.keys(environment3).filter((name53) => name53 !== SIDECAR_ENVIRONMENT_MARKER && name53 !== "PRODUCER_HYPERFRAME_MANIFEST_PATH" && (!isAllowedSidecarEnvironmentName(name53) || typeof environment3[name53] === "string" && proxyValueHasEmbeddedCredentials(name53, environment3[name53]))).sort();
 }
 function sidecarEnvironmentIsolationStatus(environment3 = process.env) {
   return {
@@ -254390,14 +254433,15 @@ async function handler8(raw2 = {}) {
     ok: true
   };
   const { path: ffmpeg, probe: ffmpegProbe } = resolveFfmpegPathDetailed();
-  const ffmpegOk = ffmpegProbe?.ok === true;
+  const ffmpegOk = ffmpegProbe?.ok === true && isAbsolute10(ffmpeg);
   checks4.ffmpeg = {
     path: ffmpeg,
     ok: ffmpegOk,
     versionLine: ffmpegProbe?.versionLine ?? null,
     env: {
       HYPERFRAMES_FFMPEG_PATH: process.env.HYPERFRAMES_FFMPEG_PATH || null,
-      CRABCODE_FFMPEG_PATH: process.env.CRABCODE_FFMPEG_PATH || null
+      CRABCODE_FFMPEG_PATH: process.env.CRABCODE_FFMPEG_PATH || null,
+      WROKCODE_FFMPEG_PATH: process.env.WROKCODE_FFMPEG_PATH || null
     },
     ...ffmpegProbe?.error ? { error: ffmpegProbe.error } : {}
   };
@@ -254408,7 +254452,7 @@ async function handler8(raw2 = {}) {
     const useMirror = args.useMirror === true;
     browser = await ensureBrowser({
       cacheDir: browsersDir(),
-      mirrorBase: useMirror ? process.env.CRABCODE_CHROME_MIRROR || "https://cdn.npmmirror.com/binaries/chrome-for-testing" : "",
+      mirrorBase: useMirror ? process.env.CRABCODE_CHROME_MIRROR || process.env.WROKCODE_CHROME_MIRROR || "https://cdn.npmmirror.com/binaries/chrome-for-testing" : "",
       log: (m) => process.stderr.write(`[doctor] ${m}
 `)
     });
@@ -254424,8 +254468,8 @@ async function handler8(raw2 = {}) {
     pluginData: pluginData(),
     browsersDir: browsersDir()
   };
-  const remoteMode = process.env.CRABCODE_HTML_VIDEO_RENDER_MODE === "remote";
-  const producerUrl = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || "";
+  const remoteMode = (process.env.CRABCODE_HTML_VIDEO_RENDER_MODE || process.env.WROKCODE_HTML_VIDEO_RENDER_MODE) === "remote";
+  const producerUrl = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || process.env.WROKCODE_HTML_VIDEO_PRODUCER_URL || "";
   const authConfigured = producerTokenConfigured();
   const remoteProbe = remoteMode && producerUrl ? await probeProducer(producerUrl, 3000, producerRequestHeaders()) : null;
   const producerOk = Boolean(remoteProbe?.ok && (remoteProbe.authRequired !== true || authConfigured));
@@ -254498,6 +254542,7 @@ function verifyProducerRuntimeAssets() {
 // src/tools/previewFrame.ts
 init_src();
 import { writeFileSync as writeFileSync18, existsSync as existsSync43, rmSync as rmSync18 } from "fs";
+import { isAbsolute as isAbsolute11 } from "path";
 import { randomUUID as randomUUID6 } from "crypto";
 init_src4();
 var name54 = "previewFrame";
@@ -254506,9 +254551,9 @@ var inputSchema5 = previewFrameInputSchema;
 var annotations5 = {
   title: "Create Video Frame Preview",
   readOnlyHint: false,
-  destructiveHint: true,
+  destructiveHint: false,
   idempotentHint: false,
-  openWorldHint: true
+  openWorldHint: false
 };
 async function handler9(raw2, context3 = {}) {
   const parsed = inputSchema5.safeParse(raw2);
@@ -254538,12 +254583,12 @@ async function handler9(raw2, context3 = {}) {
   let mp4Path;
   if (args.render) {
     mp4Path = safeOutputPath(`${id}.mp4`);
-    const remoteMode = process.env.CRABCODE_HTML_VIDEO_RENDER_MODE === "remote";
+    const remoteMode = (process.env.CRABCODE_HTML_VIDEO_RENDER_MODE || process.env.WROKCODE_HTML_VIDEO_RENDER_MODE) === "remote";
     const producerHeaders = producerRequestHeaders();
     let producerUrl;
     let browserPath;
     if (remoteMode) {
-      const configured = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL;
+      const configured = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || process.env.WROKCODE_HTML_VIDEO_PRODUCER_URL;
       if (!configured)
         return fail("producer_unavailable", "remote mode requires CRABCODE_HTML_VIDEO_PRODUCER_URL");
       try {
@@ -254595,7 +254640,10 @@ async function handler9(raw2, context3 = {}) {
       } else {
         process.env.HYPERFRAMES_BROWSER_PATH = browserPath;
         process.env.PRODUCER_HEADLESS_SHELL_PATH = browserPath;
-        process.env.HYPERFRAMES_FFMPEG_PATH = resolveFfmpegPath();
+        const resolvedFfmpeg = resolveFfmpegPathDetailed();
+        if (resolvedFfmpeg.probe?.ok && isAbsolute11(resolvedFfmpeg.path)) {
+          process.env.HYPERFRAMES_FFMPEG_PATH = resolvedFfmpeg.path;
+        }
         const { renderHtmlWithProducer: renderHtmlWithProducer2 } = await Promise.resolve().then(() => (init_src4(), exports_src));
         await renderHtmlWithProducer2({
           html: wrapped.html,

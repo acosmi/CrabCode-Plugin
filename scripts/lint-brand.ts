@@ -4,8 +4,18 @@ import {
   scanPathDetailed,
 } from "../src/policy/brandGuard.ts";
 
-const target = process.argv[2] ?? ".";
-const { violations, staleAllowlistEntries } = await scanPathDetailed(target);
+const args = process.argv.slice(2);
+let bundleMode = false;
+let target = ".";
+for (const arg of args) {
+  if (arg === "--bundle") {
+    bundleMode = true;
+    continue;
+  }
+  target = arg;
+}
+
+const { violations, staleAllowlistEntries } = await scanPathDetailed(target, { bundleMode });
 
 if (staleAllowlistEntries.length > 0) {
   process.stderr.write(`${formatStaleAllowlistEntries(staleAllowlistEntries)}\n`);

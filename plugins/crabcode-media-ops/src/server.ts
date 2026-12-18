@@ -40,16 +40,30 @@ import { StorageConflictError, StorageCorruptionError, StorageLeaseError } from 
 
 const server = new McpServer({ name: 'mediaops', version: VERSION })
 
+type ToolAnnotations = {
+  readOnlyHint: boolean
+  destructiveHint: boolean
+  idempotentHint: boolean
+  openWorldHint: boolean
+}
+
+const READ_LOCAL: ToolAnnotations = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false })
+const READ_NETWORK: ToolAnnotations = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true })
+const WRITE_LOCAL: ToolAnnotations = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false })
+const WRITE_LOCAL_IDEMPOTENT: ToolAnnotations = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false })
+const WRITE_NETWORK: ToolAnnotations = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true })
+
 /** Register a tool whose handler returns an Envelope, wiring it to the MCP result shape. */
 function register(
   name: string,
   description: string,
   inputSchema: Record<string, unknown>,
   handler: (args: any, principal?: TrustedPrincipal) => Promise<Envelope>,
+  annotations: ToolAnnotations,
 ): void {
   server.registerTool(
     name,
-    { description, inputSchema: inputSchema as any },
+    { description, inputSchema: inputSchema as any, annotations },
     async (args: any, extra: ToolRequestContext) => {
       try {
         const authorized = authorizeToolCall(name, args ?? {}, extra)
@@ -66,53 +80,53 @@ function register(
   )
 }
 
-register(capabilities.name, capabilities.description, capabilities.inputSchema, capabilities.handler)
-register(doctor.name, doctor.description, doctor.inputSchema, doctor.handler)
-register(policy.name, policy.description, policy.inputSchema, policy.handler)
+register(capabilities.name, capabilities.description, capabilities.inputSchema, capabilities.handler, READ_LOCAL)
+register(doctor.name, doctor.description, doctor.inputSchema, doctor.handler, READ_LOCAL)
+register(policy.name, policy.description, policy.inputSchema, policy.handler, READ_LOCAL)
 
-register(trends.searchName, trends.searchDescription, trends.searchInputSchema, trends.searchHandler)
-register(trends.clusterName, trends.clusterDescription, trends.clusterInputSchema, trends.clusterHandler)
+register(trends.searchName, trends.searchDescription, trends.searchInputSchema, trends.searchHandler, READ_NETWORK)
+register(trends.clusterName, trends.clusterDescription, trends.clusterInputSchema, trends.clusterHandler, READ_LOCAL)
 
-register(content.saveName, content.saveDescription, content.saveInputSchema, content.saveHandler)
-register(content.getName, content.getDescription, content.getInputSchema, content.getHandler)
-register(content.listName, content.listDescription, content.listInputSchema, content.listHandler)
+register(content.saveName, content.saveDescription, content.saveInputSchema, content.saveHandler, WRITE_LOCAL)
+register(content.getName, content.getDescription, content.getInputSchema, content.getHandler, READ_LOCAL)
+register(content.listName, content.listDescription, content.listInputSchema, content.listHandler, READ_LOCAL)
 
-register(references.registerName, references.registerDescription, references.registerInputSchema, references.registerHandler)
-register(references.getName, references.getDescription, references.getInputSchema, references.getHandler)
-register(researchCapture.name, researchCapture.description, researchCapture.inputSchema, researchCapture.handler)
-register(research.name, research.description, research.inputSchema, research.handler)
-register(research.getName, research.getDescription, research.getInputSchema, research.getHandler)
-register(originality.scanName, originality.scanDescription, originality.scanInputSchema, originality.scanHandler)
-register(originality.reviewName, originality.reviewDescription, originality.reviewInputSchema, originality.reviewHandler)
-register(editorialReview.name, editorialReview.description, editorialReview.inputSchema, editorialReview.handler)
-register(delivery.renderName, delivery.renderDescription, delivery.renderInputSchema, delivery.renderHandler)
-register(delivery.verifyName, delivery.verifyDescription, delivery.verifyInputSchema, delivery.verifyHandler)
-register(draftExport.exportDraftName, draftExport.exportDraftDescription, draftExport.exportDraftInputSchema, draftExport.exportDraftHandler)
+register(references.registerName, references.registerDescription, references.registerInputSchema, references.registerHandler, WRITE_LOCAL)
+register(references.getName, references.getDescription, references.getInputSchema, references.getHandler, READ_LOCAL)
+register(researchCapture.name, researchCapture.description, researchCapture.inputSchema, researchCapture.handler, WRITE_NETWORK)
+register(research.name, research.description, research.inputSchema, research.handler, WRITE_LOCAL)
+register(research.getName, research.getDescription, research.getInputSchema, research.getHandler, READ_LOCAL)
+register(originality.scanName, originality.scanDescription, originality.scanInputSchema, originality.scanHandler, WRITE_LOCAL)
+register(originality.reviewName, originality.reviewDescription, originality.reviewInputSchema, originality.reviewHandler, WRITE_LOCAL)
+register(editorialReview.name, editorialReview.description, editorialReview.inputSchema, editorialReview.handler, WRITE_LOCAL)
+register(delivery.renderName, delivery.renderDescription, delivery.renderInputSchema, delivery.renderHandler, WRITE_LOCAL)
+register(delivery.verifyName, delivery.verifyDescription, delivery.verifyInputSchema, delivery.verifyHandler, WRITE_LOCAL)
+register(draftExport.exportDraftName, draftExport.exportDraftDescription, draftExport.exportDraftInputSchema, draftExport.exportDraftHandler, WRITE_LOCAL)
 
-register(profiles.saveName, profiles.saveDescription, profiles.saveInputSchema, profiles.saveHandler)
-register(profiles.getName, profiles.getDescription, profiles.getInputSchema, profiles.getHandler)
-register(profiles.listName, profiles.listDescription, profiles.listInputSchema, profiles.listHandler)
-register(profiles.historyName, profiles.historyDescription, profiles.historyInputSchema, profiles.historyHandler)
-register(profiles.rollbackName, profiles.rollbackDescription, profiles.rollbackInputSchema, profiles.rollbackHandler)
+register(profiles.saveName, profiles.saveDescription, profiles.saveInputSchema, profiles.saveHandler, WRITE_LOCAL)
+register(profiles.getName, profiles.getDescription, profiles.getInputSchema, profiles.getHandler, READ_LOCAL)
+register(profiles.listName, profiles.listDescription, profiles.listInputSchema, profiles.listHandler, READ_LOCAL)
+register(profiles.historyName, profiles.historyDescription, profiles.historyInputSchema, profiles.historyHandler, READ_LOCAL)
+register(profiles.rollbackName, profiles.rollbackDescription, profiles.rollbackInputSchema, profiles.rollbackHandler, WRITE_LOCAL)
 
-register(style.templateName, style.templateDescription, style.templateInputSchema, style.templateHandler)
-register(style.saveDraftName, style.saveDraftDescription, style.saveDraftInputSchema, style.saveDraftHandler)
-register(style.submitName, style.submitDescription, style.submitInputSchema, style.submitHandler)
-register(style.getFormName, style.getFormDescription, style.getFormInputSchema, style.getFormHandler)
-register(style.proposeName, style.proposeDescription, style.proposeInputSchema, style.proposeHandler)
-register(style.confirmName, style.confirmDescription, style.confirmInputSchema, style.confirmHandler)
+register(style.templateName, style.templateDescription, style.templateInputSchema, style.templateHandler, WRITE_LOCAL_IDEMPOTENT)
+register(style.saveDraftName, style.saveDraftDescription, style.saveDraftInputSchema, style.saveDraftHandler, WRITE_LOCAL)
+register(style.submitName, style.submitDescription, style.submitInputSchema, style.submitHandler, WRITE_LOCAL)
+register(style.getFormName, style.getFormDescription, style.getFormInputSchema, style.getFormHandler, READ_LOCAL)
+register(style.proposeName, style.proposeDescription, style.proposeInputSchema, style.proposeHandler, WRITE_LOCAL)
+register(style.confirmName, style.confirmDescription, style.confirmInputSchema, style.confirmHandler, WRITE_LOCAL)
 
-register(preview.name, preview.description, preview.inputSchema, preview.handler)
-register(readiness.name, readiness.description, readiness.inputSchema, readiness.handler)
+register(preview.name, preview.description, preview.inputSchema, preview.handler, READ_LOCAL)
+register(readiness.name, readiness.description, readiness.inputSchema, readiness.handler, READ_LOCAL)
 
-register(approval.requestName, approval.requestDescription, approval.requestInputSchema, approval.requestHandler)
-register(approval.decideName, approval.decideDescription, approval.decideInputSchema, approval.decideHandler)
-register(approval.getName, approval.getDescription, approval.getInputSchema, approval.getHandler)
-register(approval.listName, approval.listDescription, approval.listInputSchema, approval.listHandler)
+register(approval.requestName, approval.requestDescription, approval.requestInputSchema, approval.requestHandler, WRITE_LOCAL)
+register(approval.decideName, approval.decideDescription, approval.decideInputSchema, approval.decideHandler, WRITE_LOCAL)
+register(approval.getName, approval.getDescription, approval.getInputSchema, approval.getHandler, READ_LOCAL)
+register(approval.listName, approval.listDescription, approval.listInputSchema, approval.listHandler, READ_LOCAL)
 
-register(packageTool.name, packageTool.description, packageTool.inputSchema, packageTool.handler)
-register(history.name, history.description, history.inputSchema, history.handler)
-register(platformRules.name, platformRules.description, platformRules.inputSchema, platformRules.handler)
+register(packageTool.name, packageTool.description, packageTool.inputSchema, packageTool.handler, WRITE_LOCAL)
+register(history.name, history.description, history.inputSchema, history.handler, READ_LOCAL)
+register(platformRules.name, platformRules.description, platformRules.inputSchema, platformRules.handler, READ_LOCAL)
 
 await server.connect(new StdioServerTransport())
 

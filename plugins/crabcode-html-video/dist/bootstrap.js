@@ -85,12 +85,20 @@ var RUNTIME_ENVIRONMENT_NAMES = [
   "PATHEXT",
   "USERPROFILE",
   "LOCALAPPDATA",
+  "APPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
   "XDG_CACHE_HOME",
   "XDG_CONFIG_HOME",
   "XDG_RUNTIME_DIR",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
-  "NODE_EXTRA_CA_CERTS"
+  "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY"
 ];
 var HTML_VIDEO_CONFIGURATION_NAMES = [
   "CRABCODE_PLUGIN_ROOT",
@@ -102,9 +110,23 @@ var HTML_VIDEO_CONFIGURATION_NAMES = [
   "CRABCODE_HTML_VIDEO_WALL_TIMEOUT_MS",
   "CRABCODE_HTML_VIDEO_RENDER_MODE",
   "CRABCODE_HTML_VIDEO_PRODUCER_URL",
+  "CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER",
   "CRABCODE_CHROME_MIRROR",
   "CRABCODE_FFMPEG_PATH",
   "CRABCODE_FFPROBE_PATH",
+  "WROKCODE_PLUGIN_ROOT",
+  "WROKCODE_PLUGIN_DATA",
+  "WROKCODE_HTML_VIDEO_DATA",
+  "WROKCODE_HTML_VIDEO_AUDIO_ROOTS",
+  "WROKCODE_HTML_VIDEO_MAX_CONCURRENT_RENDERS",
+  "WROKCODE_HTML_VIDEO_PREVIEW_TIMEOUT_MS",
+  "WROKCODE_HTML_VIDEO_WALL_TIMEOUT_MS",
+  "WROKCODE_HTML_VIDEO_RENDER_MODE",
+  "WROKCODE_HTML_VIDEO_PRODUCER_URL",
+  "WROKCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER",
+  "WROKCODE_CHROME_MIRROR",
+  "WROKCODE_FFMPEG_PATH",
+  "WROKCODE_FFPROBE_PATH",
   "HYPERFRAMES_BROWSER_PATH",
   "HYPERFRAMES_FFMPEG_PATH",
   "HYPERFRAMES_FFPROBE_PATH",
@@ -128,15 +150,15 @@ var HTML_VIDEO_CONFIGURATION_NAMES = [
 var WORKER_TOKEN_ENVIRONMENT_NAMES = [
   "CRABCODE_HTML_VIDEO_PRODUCER_TOKEN",
   "CRABCODE_HTML_VIDEO_WORKER_TOKEN",
+  "WROKCODE_HTML_VIDEO_PRODUCER_TOKEN",
+  "WROKCODE_HTML_VIDEO_WORKER_TOKEN",
   "HTML_VIDEO_WORKER_TOKEN"
 ];
 var SIDECAR_ENVIRONMENT_MARKER = "CRABCODE_HTML_VIDEO_ENV_SANITIZED";
-var exactAllowedNames = new Set([
-  ...RUNTIME_ENVIRONMENT_NAMES,
-  ...HTML_VIDEO_CONFIGURATION_NAMES,
-  ...WORKER_TOKEN_ENVIRONMENT_NAMES
-]);
+var runtimeUpperNames = new Set(RUNTIME_ENVIRONMENT_NAMES);
+var exactConfigNames = new Set(HTML_VIDEO_CONFIGURATION_NAMES);
 var exactWorkerTokenNames = new Set(WORKER_TOKEN_ENVIRONMENT_NAMES);
+var proxyUrlUpperNames = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]);
 var CREDENTIAL_SHAPED_NAME = /(?:^|_)(?:API_?KEY|ACCESS_?KEY(?:_ID)?|KEY(?:_ID)?|SECRET(?:_?ACCESS)?(?:_?KEY)?|PRIVATE_?KEY|CLIENT_?SECRET|PASSWORD|PASSWD|AUTH_?TOKEN|SESSION_?TOKEN|BEARER|CREDENTIALS?)(?:$|_)/i;
 function isCredentialShapedEnvironmentName(name) {
   return CREDENTIAL_SHAPED_NAME.test(name) || /(?:^|_)TOKEN(?:$|_)/i.test(name);
@@ -146,10 +168,25 @@ function isAllowedSidecarEnvironmentName(name) {
     return true;
   if (isCredentialShapedEnvironmentName(name))
     return false;
-  return exactAllowedNames.has(name);
+  if (exactConfigNames.has(name))
+    return true;
+  return runtimeUpperNames.has(name.toUpperCase());
+}
+function proxyValueHasEmbeddedCredentials(name, value) {
+  if (!proxyUrlUpperNames.has(name.toUpperCase()))
+    return false;
+  const trimmed = value.trim();
+  if (!trimmed)
+    return false;
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return trimmed.includes("@");
+  }
 }
 function sanitizeSidecarEnvironment(environment) {
-  const allowedEntries = Object.entries(environment).filter(([name, value]) => value !== undefined && isAllowedSidecarEnvironmentName(name));
+  const allowedEntries = Object.entries(environment).filter(([name, value]) => value !== undefined && isAllowedSidecarEnvironmentName(name) && !proxyValueHasEmbeddedCredentials(name, value));
   for (const name of Object.keys(environment))
     delete environment[name];
   for (const [name, value] of allowedEntries)
@@ -160,7 +197,7 @@ function unexpectedCredentialEnvironmentNames(environment = process.env) {
   return Object.keys(environment).filter((name) => isCredentialShapedEnvironmentName(name) && !exactWorkerTokenNames.has(name)).sort();
 }
 function unexpectedSidecarEnvironmentNames(environment = process.env) {
-  return Object.keys(environment).filter((name) => name !== SIDECAR_ENVIRONMENT_MARKER && name !== "PRODUCER_HYPERFRAME_MANIFEST_PATH" && !isAllowedSidecarEnvironmentName(name)).sort();
+  return Object.keys(environment).filter((name) => name !== SIDECAR_ENVIRONMENT_MARKER && name !== "PRODUCER_HYPERFRAME_MANIFEST_PATH" && (!isAllowedSidecarEnvironmentName(name) || typeof environment[name] === "string" && proxyValueHasEmbeddedCredentials(name, environment[name]))).sort();
 }
 function sidecarEnvironmentIsolationStatus(environment = process.env) {
   return {
@@ -171,6 +208,13 @@ function sidecarEnvironmentIsolationStatus(environment = process.env) {
 }
 
 // src/bootstrap.ts
+var redirectToStderr = (...args) => {
+  console.error(...args);
+};
+console.log = redirectToStderr;
+console.info = redirectToStderr;
+console.debug = redirectToStderr;
+console.warn = redirectToStderr;
 sanitizeSidecarEnvironment(process.env);
 process.env.PRODUCER_HYPERFRAME_MANIFEST_PATH = fileURLToPath(new URL("./hyperframe.manifest.json", import.meta.url));
 var serverUrl = new URL("./server.js", import.meta.url);

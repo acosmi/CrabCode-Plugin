@@ -53,18 +53,29 @@ async function walk(root: string, current: string, out: ManifestRecord[]): Promi
   );
   if (hasCrabcodePluginDir) {
     const manifestPath = path.join(current, ".crabcode-plugin", "plugin.json");
+    const marketplacePath = path.join(current, ".crabcode-plugin", "marketplace.json");
     try {
       const stats = await stat(manifestPath);
       if (stats.isFile()) {
         out.push(await loadManifest(manifestPath, current));
       }
     } catch {
-      out.push({
-        manifestPath,
-        pluginDir: current,
-        manifest: null,
-        parseError: "missing plugin.json",
-      });
+      let isMarketplaceOnlyRoot = false;
+      if (current === root) {
+        try {
+          isMarketplaceOnlyRoot = (await stat(marketplacePath)).isFile();
+        } catch {
+          isMarketplaceOnlyRoot = false;
+        }
+      }
+      if (!isMarketplaceOnlyRoot) {
+        out.push({
+          manifestPath,
+          pluginDir: current,
+          manifest: null,
+          parseError: "missing plugin.json",
+        });
+      }
     }
   }
 

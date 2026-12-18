@@ -1,13 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import {
   generateToneAudio,
   muxAudio,
   probeDurationSec,
+  resetFfmpegCacheForTest,
   resolveFfmpegPath,
+  resolveFfmpegPathDetailed,
+  resolveFfprobePath,
   runFfmpeg,
 } from './ffmpeg.ts'
 import { EXTERNAL_BINARY_PROBE_TIMEOUT_MS } from './probeTimeout.ts'
@@ -52,4 +55,66 @@ describe('audio mux duration contract', () => {
       rmSync(root, { recursive: true, force: true })
     }
   }, 60_000)
+})
+
+const posixTest = test.skipIf(process.platform === 'win32')
+
+describe('absolute PATH ffmpeg/ffprobe resolution (F2)', () => {
+  posixTest('resolves PATH ffmpeg and ffprobe to absolute paths and never writes bare names', () => {
+    const root = mkdtempSync(join(tmpdir(), 'crab-ffmpeg-abs-'))
+    const envKeys = [
+      'HYPERFRAMES_FFMPEG_PATH',
+      'CRABCODE_FFMPEG_PATH',
+      'WROKCODE_FFMPEG_PATH',
+      'FFMPEG_PATH',
+      'HYPERFRAMES_FFPROBE_PATH',
+      'CRABCODE_FFPROBE_PATH',
+      'WROKCODE_FFPROBE_PATH',
+      'FFPROBE_PATH',
+      'PATH',
+    ]
+    const saved = envKeys.map((key) => [key, process.env[key]] as const)
+    try {
+      const fakeFfmpeg = join(root, 'ffmpeg')
+      const fakeFfprobe = join(root, 'ffprobe')
+      writeFileSync(fakeFfmpeg, '#!/bin/sh\necho "ffmpeg version 7.0-test"\n', { mode: 0o755 })
+      writeFileSync(fakeFfprobe, '#!/bin/sh\necho "ffprobe version 7.0-test"\n', { mode: 0o755 })
+      chmodSync(fakeFfmpeg, 0o755)
+      chmodSync(fakeFfprobe, 0o755)
+
+      for (const key of envKeys) delete process.env[key]
+      process.env.HYPERFRAMES_FFMPEG_PATH = fakeFfmpeg
+      process.env.PATH = root
+      resetFfmpegCacheForTest()
+
+      const detailed = resolveFfmpegPathDetailed()
+      expect(detailed.probe?.ok).toBe(true)
+      expect(isAbsolute(detailed.path)).toBe(true)
+      expect(detailed.path).toBe(fakeFfmpeg)
+
+      // Subsequent resolution after writing HYPERFRAMES_FFMPEG_PATH still hits cache with absolute path
+      process.env.HYPERFRAMES_FFMPEG_PATH = detailed.path
+      const second = resolveFfmpegPathDetailed()
+      expect(second.path).toBe(fakeFfmpeg)
+      expect(isAbsolute(second.path)).toBe(true)
+
+      const ffprobePath = resolveFfprobePath()
+      expect(isAbsolute(ffprobePath)).toBe(true)
+      expect(ffprobePath).toBe(fakeFfprobe)
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      resetFfmpegCacheForTest()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  posixTest('resolved ffmpeg from PATH without ffmpeg-static is never a bare command name', () => {
+    const detailed = resolveFfmpegPathDetailed()
+    if (detailed.probe?.ok) {
+      expect(isAbsolute(detailed.path)).toBe(true)
+    }
+  })
 })

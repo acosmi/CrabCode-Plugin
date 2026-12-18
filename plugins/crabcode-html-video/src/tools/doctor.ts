@@ -6,7 +6,7 @@ import {
 } from '@crabcode/multi-segment'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { ok, fail, type Envelope } from '../envelope.ts'
 import { browsersDir, pluginData, pluginRoot } from '../paths.ts'
 import { doctorInputSchema, validationMessage } from '../contracts.ts'
@@ -50,7 +50,7 @@ export async function handler(raw: unknown = {}): Promise<Envelope> {
   // in hand — the same defect PR #4 removed on the browser side, on a binary
   // roughly thirty times larger.
   const { path: ffmpeg, probe: ffmpegProbe } = resolveFfmpegPathDetailed()
-  const ffmpegOk = ffmpegProbe?.ok === true
+  const ffmpegOk = ffmpegProbe?.ok === true && isAbsolute(ffmpeg)
   checks.ffmpeg = {
     path: ffmpeg,
     ok: ffmpegOk,
@@ -58,6 +58,7 @@ export async function handler(raw: unknown = {}): Promise<Envelope> {
     env: {
       HYPERFRAMES_FFMPEG_PATH: process.env.HYPERFRAMES_FFMPEG_PATH || null,
       CRABCODE_FFMPEG_PATH: process.env.CRABCODE_FFMPEG_PATH || null,
+      WROKCODE_FFMPEG_PATH: process.env.WROKCODE_FFMPEG_PATH || null,
     },
     ...(ffmpegProbe?.error ? { error: ffmpegProbe.error } : {}),
   }
@@ -70,7 +71,9 @@ export async function handler(raw: unknown = {}): Promise<Envelope> {
     browser = await ensureBrowser({
       cacheDir: browsersDir(),
       mirrorBase: useMirror
-        ? process.env.CRABCODE_CHROME_MIRROR || 'https://cdn.npmmirror.com/binaries/chrome-for-testing'
+        ? process.env.CRABCODE_CHROME_MIRROR ||
+          process.env.WROKCODE_CHROME_MIRROR ||
+          'https://cdn.npmmirror.com/binaries/chrome-for-testing'
         : '',
       log: (m) => process.stderr.write(`[doctor] ${m}\n`),
     })
@@ -93,8 +96,10 @@ export async function handler(raw: unknown = {}): Promise<Envelope> {
     browsersDir: browsersDir(),
   }
 
-  const remoteMode = process.env.CRABCODE_HTML_VIDEO_RENDER_MODE === 'remote'
-  const producerUrl = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || ''
+  const remoteMode =
+    (process.env.CRABCODE_HTML_VIDEO_RENDER_MODE || process.env.WROKCODE_HTML_VIDEO_RENDER_MODE) === 'remote'
+  const producerUrl =
+    process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || process.env.WROKCODE_HTML_VIDEO_PRODUCER_URL || ''
   const authConfigured = producerTokenConfigured()
   const remoteProbe =
     remoteMode && producerUrl

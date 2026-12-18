@@ -1,31 +1,547 @@
 import type { Browser, Page } from '@playwright/test'
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import { createRequire } from 'node:module'
+import { lstat, mkdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { resolveDataDir } from '../storage.ts'
+import { artifactRef, sha256Bytes, writeJson } from './artifacts.ts'
+import type { DeliveryQaResult, QaArtifactRef, QaCheckResult, QaStatus, QaToolVersions } from './types.ts'
+
+export const REQUIRED_PLAYWRIGHT_VERSION = '1.61.1'
+export const REQUIRED_AXE_VERSION = '4.12.1'
+export const REQUIRED_VNU_VERSION = '26.7.15'
+export const REQUIRED_CHROMIUM_VERSION = '149.0.7827.55'
+export const REQUIRED_JAVA_MAJOR = 17
+
+export type QaPackageName = '@playwright/test' | '@axe-core/playwright' | 'vnu-jar'
+
+export const QA_PACKAGE_VERSIONS: Readonly<Record<QaPackageName, string>> = Object.freeze({
+  '@playwright/test': REQUIRED_PLAYWRIGHT_VERSION,
+  '@axe-core/playwright': REQUIRED_AXE_VERSION,
+  'vnu-jar': REQUIRED_VNU_VERSION,
+})
+
+export type ResolvedQaDependency = {
+  packageName: QaPackageName
+  expectedVersion: string
+  installed: boolean
+  version: string | null
+  versionMatched: boolean
+  source: string | null
+  rootPath: string | null
+  packageJsonPath: string | null
+  entryPath: string | null
+  jarPath?: string | null
+  detail?: string
+  rejectedRoots: string[]
+}
+
+export type JavaRuntimeProbe = {
+  installed: boolean
+  executable: string | null
+  version: string | null
+  major: number | null
+  requiredMajor: number
+  versionMatched: boolean
+  detail?: string
+}
+
+export type ChromiumRuntimeProbe = {
+  installed: boolean
+  executablePath: string | null
+  version: string | null
+  requiredVersion: string
+  versionMatched: boolean
+  detail?: string
+}
+
+type QaCandidateRoot = {
+  source: string
+  rawPath: string
+  external: boolean
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const REQUIRED_CHROMIUM_VERSION_REGEX = new RegExp(`(?:^|[^\\d.])${escapeRegExp(REQUIRED_CHROMIUM_VERSION)}(?:$|[^\\d.])`)
+
+function derivePluginRoot(): string {
+  const entryPath = fileURLToPath(import.meta.url)
+  if (/[\\/]dist[\\/]server\.js$/.test(entryPath)) return resolve(dirname(entryPath), '..')
+  return resolve(dirname(entryPath), '..', '..')
+}
+
+function qaCandidateRoots(): QaCandidateRoot[] {
+  const envRoot = process.env.MEDIAOPS_QA_RUNTIME_DIR?.trim()
+  if (envRoot) {
+    // Explicit override is authoritative and fail-closed: never silently fall
+    // back to another tree when an operator pinned MEDIAOPS_QA_RUNTIME_DIR.
+    return [{ source: 'env:MEDIAOPS_QA_RUNTIME_DIR', rawPath: resolve(envRoot), external: true }]
+  }
+  const roots: QaCandidateRoot[] = []
+  const dataDirInfo = resolveDataDir()
+  // Never load executable JS/JAR code from the non-durable /tmp fallback dir.
+  if (!dataDirInfo.usedFallback) {
+    roots.push({
+      source: 'data-dir:qa-runtime',
+      rawPath: resolve(dataDirInfo.dir, 'qa-runtime'),
+      external: true,
+    })
+  }
+  roots.push({
+    source: 'plugin-root',
+    rawPath: derivePluginRoot(),
+    external: false,
+  })
+  return roots
+}
+
+async function assertSafePosixEntry(targetPath: string, label: string): Promise<string | null> {
+  if (process.platform === 'win32' || typeof process.getuid !== 'function') return null
+  const info = await stat(targetPath)
+  const currentUid = process.getuid()
+  if (info.uid !== currentUid) {
+    return `${label} (${targetPath}) is owned by uid ${info.uid}, expected ${currentUid}.`
+  }
+  if ((info.mode & 0o022) !== 0) {
+    return `${label} (${targetPath}) is group- or world-writable (mode 0${(info.mode & 0o777).toString(8)}).`
+  }
+  return null
+}
+
+async function validateCandidateRoot(candidate: QaCandidateRoot): Promise<{ realRoot: string | null; rejection: string | null }> {
+  let lst
+  try {
+    lst = await lstat(candidate.rawPath)
+  } catch (error: any) {
+    if (error?.code === 'ENOENT') return { realRoot: null, rejection: null }
+    return { realRoot: null, rejection: `Rejected ${candidate.source}: ${errorMessage(error)}` }
+  }
+  if (candidate.external) {
+    if (lst.isSymbolicLink()) {
+      return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): external QA runtime root must not be a symlink.` }
+    }
+    if (!lst.isDirectory()) {
+      return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): external QA runtime root is not a directory.` }
+    }
+    if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+      const currentUid = process.getuid()
+      if (lst.uid !== currentUid) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): directory is owned by uid ${lst.uid}, expected ${currentUid}.` }
+      }
+      if ((lst.mode & 0o022) !== 0) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): directory is group- or world-writable (mode 0${(lst.mode & 0o777).toString(8)}).` }
+      }
+    }
+    const nmPath = join(candidate.rawPath, 'node_modules')
+    try {
+      const nmLst = await lstat(nmPath)
+      if (nmLst.isSymbolicLink()) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${nmPath}): node_modules must not be a symlink.` }
+      }
+      if (!nmLst.isDirectory()) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${nmPath}): node_modules is not a directory.` }
+      }
+      const nmSecurity = await assertSafePosixEntry(nmPath, `${candidate.source}/node_modules`)
+      if (nmSecurity) return { realRoot: null, rejection: `Rejected ${nmSecurity}` }
+    } catch (error: any) {
+      if (error?.code !== 'ENOENT') {
+        return { realRoot: null, rejection: `Rejected ${candidate.source}/node_modules: ${errorMessage(error)}` }
+      }
+    }
+  }
+  const realRoot = await realpath(candidate.rawPath)
+  return { realRoot, rejection: null }
+}
+
+async function resolvePackageInRoot(
+  packageName: QaPackageName,
+  candidate: QaCandidateRoot,
+  realRoot: string,
+): Promise<{ dep: ResolvedQaDependency | null; rejection: string | null }> {
+  const expectedVersion = QA_PACKAGE_VERSIONS[packageName]
+  const req = createRequire(join(realRoot, 'package.json'))
+  let rawPkgJsonPath: string | null = null
+  try {
+    rawPkgJsonPath = req.resolve(`${packageName}/package.json`)
+  } catch {
+    const directPkgJson = join(realRoot, 'node_modules', ...packageName.split('/'), 'package.json')
+    if (existsSync(directPkgJson)) {
+      rawPkgJsonPath = directPkgJson
+    } else {
+      try {
+        let current = dirname(req.resolve(packageName))
+        while (isInside(realRoot, current)) {
+          const probe = join(current, 'package.json')
+          try {
+            const parsed = JSON.parse(await readFile(probe, 'utf8')) as { name?: unknown }
+            if (parsed.name === packageName) {
+              rawPkgJsonPath = probe
+              break
+            }
+          } catch {
+            // Continue walking upward inside realRoot.
+          }
+          const parent = dirname(current)
+          if (parent === current) break
+          current = parent
+        }
+      } catch {
+        return { dep: null, rejection: null }
+      }
+    }
+  }
+  if (!rawPkgJsonPath) return { dep: null, rejection: null }
+
+  let realPkgJson: string
+  try {
+    realPkgJson = await realpath(rawPkgJsonPath)
+  } catch {
+    return { dep: null, rejection: null }
+  }
+  if (!isInside(realRoot, realPkgJson)) {
+    const escapedDirect = existsSync(join(realRoot, 'node_modules', ...packageName.split('/')))
+    return {
+      dep: null,
+      rejection: candidate.external && escapedDirect
+        ? `Rejected ${candidate.source}: ${packageName} resolves outside root (${realPkgJson}).`
+        : null,
+    }
+  }
+  if (candidate.external) {
+    const pkgSecurity = await assertSafePosixEntry(realPkgJson, `${candidate.source}/${packageName}/package.json`)
+    if (pkgSecurity) return { dep: null, rejection: `Rejected ${pkgSecurity}` }
+  }
+
+  let version: string | null = null
+  try {
+    const parsed = JSON.parse(await readFile(realPkgJson, 'utf8')) as { name?: unknown; version?: unknown }
+    if (parsed.name && parsed.name !== packageName) {
+      return { dep: null, rejection: `Rejected ${candidate.source}: ${realPkgJson} declares name ${String(parsed.name)}, expected ${packageName}.` }
+    }
+    version = typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null
+  } catch (error) {
+    return { dep: null, rejection: `Rejected ${candidate.source}: unreadable ${packageName}/package.json (${errorMessage(error)}).` }
+  }
+
+  let realEntry: string | null = null
+  let realJar: string | null = null
+  if (packageName === 'vnu-jar') {
+    const jarCandidate = join(dirname(realPkgJson), 'build', 'dist', 'vnu.jar')
+    try {
+      realJar = await realpath(jarCandidate)
+      const jarStat = await stat(realJar)
+      if (!jarStat.isFile()) {
+        return { dep: null, rejection: `Rejected ${candidate.source}: vnu.jar is not a regular file.` }
+      }
+      if (!isInside(realRoot, realJar)) {
+        return { dep: null, rejection: `Rejected ${candidate.source}: vnu.jar resolves outside root (${realJar}).` }
+      }
+      if (candidate.external) {
+        const jarSecurity = await assertSafePosixEntry(realJar, `${candidate.source}/vnu.jar`)
+        if (jarSecurity) return { dep: null, rejection: `Rejected ${jarSecurity}` }
+      }
+    } catch {
+      return {
+        dep: {
+          packageName,
+          expectedVersion,
+          installed: false,
+          version,
+          versionMatched: false,
+          source: candidate.source,
+          rootPath: realRoot,
+          packageJsonPath: realPkgJson,
+          entryPath: null,
+          jarPath: null,
+          detail: `vnu-jar ${version ?? 'unknown'} in ${candidate.source} is missing build/dist/vnu.jar.`,
+          rejectedRoots: [],
+        },
+        rejection: null,
+      }
+    }
+  } else {
+    try {
+      const resolvedEntry = req.resolve(packageName)
+      realEntry = await realpath(resolvedEntry)
+    } catch (error) {
+      return {
+        dep: {
+          packageName,
+          expectedVersion,
+          installed: false,
+          version,
+          versionMatched: false,
+          source: candidate.source,
+          rootPath: realRoot,
+          packageJsonPath: realPkgJson,
+          entryPath: null,
+          detail: `Cannot resolve entry for ${packageName} in ${candidate.source}: ${errorMessage(error)}`,
+          rejectedRoots: [],
+        },
+        rejection: null,
+      }
+    }
+    if (!isInside(realRoot, realEntry)) {
+      return { dep: null, rejection: `Rejected ${candidate.source}: ${packageName} entry resolves outside root (${realEntry}).` }
+    }
+    if (candidate.external) {
+      const entrySecurity = await assertSafePosixEntry(realEntry, `${candidate.source}/${packageName} entry`)
+      if (entrySecurity) return { dep: null, rejection: `Rejected ${entrySecurity}` }
+    }
+  }
+
+  const versionMatched = version === expectedVersion
+  return {
+    dep: {
+      packageName,
+      expectedVersion,
+      installed: true,
+      version,
+      versionMatched,
+      source: candidate.source,
+      rootPath: realRoot,
+      packageJsonPath: realPkgJson,
+      entryPath: realEntry,
+      ...(packageName === 'vnu-jar' ? { jarPath: realJar } : {}),
+      ...(versionMatched
+        ? {}
+        : { detail: `Expected ${packageName} ${expectedVersion}, found ${version ?? 'unknown'} in ${candidate.source}.` }),
+      rejectedRoots: [],
+    },
+    rejection: null,
+  }
+}
+
+export async function resolveQaDependency(packageName: QaPackageName): Promise<ResolvedQaDependency> {
+  const expectedVersion = QA_PACKAGE_VERSIONS[packageName]
+  const rejectedRoots: string[] = []
+  let firstMismatch: ResolvedQaDependency | null = null
+
+  for (const candidate of qaCandidateRoots()) {
+    const validated = await validateCandidateRoot(candidate)
+    if (validated.rejection) {
+      rejectedRoots.push(validated.rejection)
+      continue
+    }
+    if (!validated.realRoot) continue
+    const resolved = await resolvePackageInRoot(packageName, candidate, validated.realRoot)
+    if (resolved.rejection) {
+      rejectedRoots.push(resolved.rejection)
+      continue
+    }
+    if (!resolved.dep) continue
+    if (resolved.dep.installed && resolved.dep.versionMatched) {
+      return { ...resolved.dep, rejectedRoots }
+    }
+    if (!firstMismatch) firstMismatch = resolved.dep
+  }
+
+  if (firstMismatch) {
+    return { ...firstMismatch, rejectedRoots }
+  }
+  return {
+    packageName,
+    expectedVersion,
+    installed: false,
+    version: null,
+    versionMatched: false,
+    source: null,
+    rootPath: null,
+    packageJsonPath: null,
+    entryPath: null,
+    ...(packageName === 'vnu-jar' ? { jarPath: null } : {}),
+    detail: rejectedRoots.length > 0
+      ? `${packageName} not found in any trusted QA runtime root (${rejectedRoots.join(' ')})`
+      : `${packageName}@${expectedVersion} is not installed in MEDIAOPS_QA_RUNTIME_DIR, ${'${CRABCODE_PLUGIN_DATA}/qa-runtime'}, or plugin root.`,
+    rejectedRoots,
+  }
+}
 
 // Playwright/axe are heavy optional delivery-QA dependencies. They must load
-// lazily at QA execution time so the self-contained dist/server.js can complete
-// MCP initialize/tools/list without them installed (audit §7.6).
+// lazily at QA execution time AFTER verifying exact locked version and safe
+// root containment so dist/server.js starts offline without auto-install.
 async function loadChromium(): Promise<typeof import('@playwright/test')['chromium']> {
+  const dep = await resolveQaDependency('@playwright/test')
+  if (!dep.installed || !dep.entryPath) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @playwright/test is not installed (${dep.detail ?? 'missing'})`)
+  }
+  if (!dep.versionMatched) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY Expected @playwright/test ${REQUIRED_PLAYWRIGHT_VERSION}, found ${dep.version} (${dep.source}).`)
+  }
   try {
-    return (await import('@playwright/test')).chromium
+    const mod = await import(pathToFileURL(dep.entryPath).href)
+    const chromium = mod.chromium ?? mod.default?.chromium
+    if (!chromium) throw new Error('module did not export chromium')
+    return chromium
   } catch (error) {
-    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @playwright/test is not installed in this distribution (${errorMessage(error)})`)
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY failed to load @playwright/test (${errorMessage(error)})`)
   }
 }
 
 async function loadAxeBuilder(): Promise<typeof import('@axe-core/playwright')['default']> {
+  const dep = await resolveQaDependency('@axe-core/playwright')
+  if (!dep.installed || !dep.entryPath) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @axe-core/playwright is not installed (${dep.detail ?? 'missing'})`)
+  }
+  if (!dep.versionMatched) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY Expected @axe-core/playwright ${REQUIRED_AXE_VERSION}, found ${dep.version} (${dep.source}).`)
+  }
   try {
-    return (await import('@axe-core/playwright')).default
+    const mod = await import(pathToFileURL(dep.entryPath).href)
+    const builder = mod.default?.default ?? mod.default ?? mod.AxeBuilder
+    if (!builder) throw new Error('module did not export AxeBuilder')
+    return builder
   } catch (error) {
-    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @axe-core/playwright is not installed in this distribution (${errorMessage(error)})`)
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY failed to load @axe-core/playwright (${errorMessage(error)})`)
   }
 }
-import { spawn } from 'node:child_process'
-import { createServer, type Server } from 'node:http'
-import { createRequire } from 'node:module'
-import { mkdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { artifactRef, sha256Bytes, writeJson } from './artifacts.ts'
-import type { DeliveryQaResult, QaArtifactRef, QaCheckResult, QaStatus, QaToolVersions } from './types.ts'
+
+export async function probeJavaRuntime(javaBinOverride?: string): Promise<JavaRuntimeProbe> {
+  const rawBin = (javaBinOverride ?? process.env.MEDIAOPS_QA_JAVA?.trim()) || 'java'
+  const executable = isAbsolute(rawBin)
+    ? (existsSync(rawBin) ? rawBin : null)
+    : (Bun.which(rawBin) ?? null)
+  if (!executable) {
+    return {
+      installed: false,
+      executable: null,
+      version: null,
+      major: null,
+      requiredMajor: REQUIRED_JAVA_MAJOR,
+      versionMatched: false,
+      detail: `Java executable "${rawBin}" not found on PATH (Nu ${REQUIRED_VNU_VERSION} requires Java ${REQUIRED_JAVA_MAJOR}+).`,
+    }
+  }
+  const probe = await runCommand([executable, '-version'], process.cwd(), 5_000, 64 * 1024)
+  const firstLine = (probe.stderr || probe.stdout).trim().split(/\r?\n/)[0]?.trim() || null
+  if (probe.spawnError || probe.timedOut || probe.signal || probe.exitCode !== 0 || !firstLine) {
+    const reason = probe.spawnError
+      ?? (probe.timedOut ? 'java -version timed out after 5s' : null)
+      ?? (probe.signal ? `terminated by signal ${probe.signal}` : null)
+      ?? `exited with code ${probe.exitCode}`
+    return {
+      installed: true,
+      executable,
+      version: firstLine,
+      major: null,
+      requiredMajor: REQUIRED_JAVA_MAJOR,
+      versionMatched: false,
+      detail: `Java version probe failed: ${reason}.`,
+    }
+  }
+  const major = javaMajor(firstLine)
+  const versionMatched = major !== null && major >= REQUIRED_JAVA_MAJOR
+  return {
+    installed: true,
+    executable,
+    version: firstLine,
+    major,
+    requiredMajor: REQUIRED_JAVA_MAJOR,
+    versionMatched,
+    ...(versionMatched
+      ? {}
+      : { detail: `Nu ${REQUIRED_VNU_VERSION} requires Java ${REQUIRED_JAVA_MAJOR}+; found ${firstLine}.` }),
+  }
+}
+
+export async function probeChromiumRuntime(playwrightDep?: ResolvedQaDependency): Promise<ChromiumRuntimeProbe> {
+  let executablePath = process.env.MEDIAOPS_QA_CHROMIUM_EXECUTABLE?.trim() || ''
+  if (!executablePath) {
+    const pw = playwrightDep ?? await resolveQaDependency('@playwright/test')
+    if (!pw.installed || !pw.versionMatched || !pw.entryPath) {
+      return {
+        installed: false,
+        executablePath: null,
+        version: null,
+        requiredVersion: REQUIRED_CHROMIUM_VERSION,
+        versionMatched: false,
+        detail: `@playwright/test ${REQUIRED_PLAYWRIGHT_VERSION} is not ready; cannot resolve Chromium executable.`,
+      }
+    }
+    try {
+      const mod = await import(pathToFileURL(pw.entryPath).href)
+      const chromium = mod.chromium ?? mod.default?.chromium
+      executablePath = typeof chromium?.executablePath === 'function' ? String(chromium.executablePath() ?? '').trim() : ''
+    } catch (error) {
+      return {
+        installed: false,
+        executablePath: null,
+        version: null,
+        requiredVersion: REQUIRED_CHROMIUM_VERSION,
+        versionMatched: false,
+        detail: `Failed to resolve Playwright Chromium path: ${errorMessage(error)}`,
+      }
+    }
+  }
+  if (!executablePath) {
+    return {
+      installed: false,
+      executablePath: null,
+      version: null,
+      requiredVersion: REQUIRED_CHROMIUM_VERSION,
+      versionMatched: false,
+      detail: 'No Chromium executable path configured or resolved.',
+    }
+  }
+  try {
+    const info = await stat(executablePath)
+    if (!info.isFile()) {
+      return {
+        installed: false,
+        executablePath,
+        version: null,
+        requiredVersion: REQUIRED_CHROMIUM_VERSION,
+        versionMatched: false,
+        detail: `Chromium path is not a regular file: ${executablePath}`,
+      }
+    }
+  } catch {
+    return {
+      installed: false,
+      executablePath,
+      version: null,
+      requiredVersion: REQUIRED_CHROMIUM_VERSION,
+      versionMatched: false,
+      detail: `Bundled Chromium ${REQUIRED_CHROMIUM_VERSION} binary is missing at ${executablePath}. Run "./node_modules/.bin/playwright install chromium" (or "bunx playwright@${REQUIRED_PLAYWRIGHT_VERSION} install chromium").`,
+    }
+  }
+
+  const probe = await runCommand([executablePath, '--version'], process.cwd(), 5_000, 64 * 1024)
+  const combined = `${probe.stdout}\n${probe.stderr}`.trim()
+  const firstLine = combined.split(/\r?\n/).find((line) => line.trim())?.trim() || null
+  if (probe.spawnError || probe.timedOut || probe.signal || probe.exitCode !== 0 || !firstLine) {
+    const reason = probe.spawnError
+      ?? (probe.timedOut ? 'chromium --version timed out after 5s' : null)
+      ?? (probe.signal ? `terminated by signal ${probe.signal}` : null)
+      ?? `exited with code ${probe.exitCode}`
+    return {
+      installed: true,
+      executablePath,
+      version: firstLine,
+      requiredVersion: REQUIRED_CHROMIUM_VERSION,
+      versionMatched: false,
+      detail: `Chromium version probe failed: ${reason}.`,
+    }
+  }
+  const versionMatched = REQUIRED_CHROMIUM_VERSION_REGEX.test(combined)
+  return {
+    installed: true,
+    executablePath,
+    version: firstLine,
+    requiredVersion: REQUIRED_CHROMIUM_VERSION,
+    versionMatched,
+    ...(versionMatched
+      ? {}
+      : { detail: `Expected Chromium ${REQUIRED_CHROMIUM_VERSION}, found "${firstLine}" at ${executablePath}.` }),
+  }
+}
 
 const BROWSER_LAUNCH_TIMEOUT_MS = 45_000
 const PAGE_GOTO_TIMEOUT_MS = 30_000
@@ -125,14 +641,9 @@ function ensureBrowserHooks(): void {
   installBrowserShutdownHooks()
 }
 
-const REQUIRED_PLAYWRIGHT_VERSION = '1.61.1'
-const REQUIRED_AXE_VERSION = '4.12.1'
-const REQUIRED_VNU_VERSION = '26.7.15'
-const REQUIRED_CHROMIUM_VERSION = '149.0.7827.55'
 const VIEWPORTS = [320, 375, 768, 1440] as const
 const COLOR_SCHEMES = ['light', 'dark'] as const
 const WHITE = 'rgb(255, 255, 255)'
-const require = createRequire(import.meta.url)
 
 type CommandResult = {
   command: string[]
@@ -181,44 +692,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function javaMajor(versionLine: string): number | null {
-  const match = versionLine.match(/version\s+"(?:(\d+)\.)?(\d+)/i)
+export function javaMajor(versionLine: string): number | null {
+  const match = versionLine.match(/version\s+"(\d+)(?:\.(\d+))?/i)
   if (!match) return null
-  const major = Number(match[1] ?? match[2])
-  return Number.isInteger(major) ? major : null
-}
-
-async function resolvePackageJson(packageName: string): Promise<string> {
-  try {
-    return require.resolve(`${packageName}/package.json`)
-  } catch {
-    let current = dirname(require.resolve(packageName))
-    while (true) {
-      const candidate = join(current, 'package.json')
-      try {
-        const parsed = JSON.parse(await readFile(candidate, 'utf8')) as { name?: unknown }
-        if (parsed.name === packageName) return candidate
-      } catch {
-        // Continue walking to the package root.
-      }
-      const parent = dirname(current)
-      if (parent === current) break
-      current = parent
-    }
-    throw new Error(`Cannot locate package.json for ${packageName}.`)
+  const first = Number(match[1])
+  if (first === 1 && match[2]) {
+    const legacy = Number(match[2])
+    return Number.isInteger(legacy) ? legacy : null
   }
+  return Number.isInteger(first) ? first : null
 }
 
-async function packageVersion(packageName: string): Promise<string> {
-  const packageJsonPath = await resolvePackageJson(packageName)
-  const parsed = JSON.parse(await readFile(packageJsonPath, 'utf8')) as { version?: unknown }
-  if (typeof parsed.version !== 'string' || !parsed.version) throw new Error(`${packageName} has no readable package version.`)
-  return parsed.version
-}
-
-async function runCommand(command: string[], cwd: string): Promise<CommandResult> {
-  const timeoutMs = 60_000
-  const maxOutputBytes = 8 * 1024 * 1024
+async function runCommand(command: string[], cwd: string, timeoutMs = 60_000, maxOutputBytes = 8 * 1024 * 1024): Promise<CommandResult> {
   return await new Promise<CommandResult>((resolveResult) => {
     let stdout = ''
     let stderr = ''
@@ -465,28 +950,39 @@ async function runNuQa(args: {
   html: QaArtifactRef
   qaRoot: string
   javaBin: string
-  vnuVersion: string
+  vnuDep: ResolvedQaDependency
 }): Promise<{ report: QaArtifactRef; status: QaStatus; check: QaCheckResult; javaVersion: string | null; runtimeVersion: string | null; errors: string[] }> {
   const startedAt = new Date().toISOString()
   const errors: string[] = []
-  const vnuPackagePath = await resolvePackageJson('vnu-jar')
-  const jarPath = join(dirname(vnuPackagePath), 'build', 'dist', 'vnu.jar')
-  const jar = await artifactRef(dirname(jarPath), jarPath)
-  const javaProbe = await runCommand([args.javaBin, '-version'], args.artifactRoot)
+  const vnuVersion = args.vnuDep.version ?? 'missing'
+  const jarPath = args.vnuDep.jarPath ?? null
+  let jar: QaArtifactRef | null = null
+
+  // Validate pinned vnu-jar version BEFORE executing java -jar (audit R4).
+  if (!args.vnuDep.installed || !jarPath) {
+    errors.push(`DEPENDENCY_NOT_READY vnu-jar ${REQUIRED_VNU_VERSION} is not available: ${args.vnuDep.detail ?? 'missing vnu.jar'}`)
+  } else if (!args.vnuDep.versionMatched || vnuVersion !== REQUIRED_VNU_VERSION) {
+    errors.push(`Expected vnu-jar ${REQUIRED_VNU_VERSION}, found ${vnuVersion}. Refusing to execute unverified JAR.`)
+  } else {
+    jar = await artifactRef(dirname(jarPath), jarPath)
+  }
+
+  const javaProbe = await runCommand([args.javaBin, '-version'], args.artifactRoot, 5_000, 64 * 1024)
   const javaVersion = javaProbe.exitCode === 0
     ? (javaProbe.stderr || javaProbe.stdout).trim().split(/\r?\n/)[0] ?? null
     : null
+  const major = javaVersion ? javaMajor(javaVersion) : null
   if (javaProbe.spawnError) errors.push(`Java executable unavailable: ${javaProbe.spawnError}`)
   else if (javaProbe.timedOut) errors.push('Java version probe timed out.')
   else if (javaProbe.signal) errors.push(`Java version probe ended by signal ${javaProbe.signal}.`)
   else if (javaProbe.outputLimitExceeded) errors.push('Java version probe exceeded the output limit.')
   else if (javaProbe.exitCode !== 0) errors.push(`Java version probe exited ${javaProbe.exitCode}: ${(javaProbe.stderr || javaProbe.stdout).trim()}`)
-  else if (javaVersion && (javaMajor(javaVersion) ?? 0) < 17) errors.push(`Nu ${REQUIRED_VNU_VERSION} requires Java 17 or newer; found ${javaVersion}.`)
+  else if ((major ?? 0) < REQUIRED_JAVA_MAJOR) errors.push(`Nu ${REQUIRED_VNU_VERSION} requires Java ${REQUIRED_JAVA_MAJOR} or newer; found ${javaVersion ?? 'unknown'}.`)
 
   let runtimeProbe: CommandResult | null = null
   let validation: CommandResult | null = null
   let parsed: { messages: unknown[]; raw: unknown } | null = null
-  if (javaVersion) {
+  if (errors.length === 0 && jarPath) {
     runtimeProbe = await runCommand([args.javaBin, '-jar', jarPath, '--version'], args.artifactRoot)
     if (runtimeProbe.exitCode !== 0) {
       errors.push(`Nu runtime version probe failed: ${runtimeProbe.spawnError ?? (runtimeProbe.stderr || runtimeProbe.stdout).trim()}`)
@@ -502,7 +998,6 @@ async function runNuQa(args: {
     if (parsed && parsed.messages.length > 0) errors.push(`Nu Html Checker reported ${parsed.messages.length} HTML error(s).`)
   }
   const runtimeVersion = runtimeProbe?.exitCode === 0 ? (runtimeProbe.stdout || runtimeProbe.stderr).trim() : null
-  if (args.vnuVersion !== REQUIRED_VNU_VERSION) errors.push(`Expected vnu-jar ${REQUIRED_VNU_VERSION}, found ${args.vnuVersion}.`)
   if (runtimeVersion && !runtimeVersion.startsWith(REQUIRED_VNU_VERSION)) {
     errors.push(`Expected Nu runtime ${REQUIRED_VNU_VERSION}, found ${runtimeVersion}.`)
   }
@@ -517,11 +1012,11 @@ async function runNuQa(args: {
     tools: {
       javaExecutable: args.javaBin,
       javaVersion,
-      vnuPackageVersion: args.vnuVersion,
+      vnuPackageVersion: vnuVersion,
       vnuRuntimeVersion: runtimeVersion,
       jarPath,
-      jarSha256: jar.sha256,
-      jarByteSize: jar.byteSize,
+      jarSha256: jar?.sha256 ?? null,
+      jarByteSize: jar?.byteSize ?? null,
     },
     javaProbe,
     runtimeProbe,
@@ -804,11 +1299,14 @@ async function runDeliveryQaOnce(artifactRoot: string, htmlRelativePath: string,
   await rm(qaRoot, { recursive: true, force: true })
   await mkdir(qaRoot, { recursive: true })
   const html = await artifactRef(root, htmlPath)
-  const [playwrightVersion, axeVersion, vnuVersion] = await Promise.all([
-    packageVersion('@playwright/test'),
-    packageVersion('@axe-core/playwright'),
-    packageVersion('vnu-jar'),
+  const [playwrightDep, axeDep, vnuDep] = await Promise.all([
+    resolveQaDependency('@playwright/test'),
+    resolveQaDependency('@axe-core/playwright'),
+    resolveQaDependency('vnu-jar'),
   ])
+  const playwrightVersion = playwrightDep.version ?? 'missing'
+  const axeVersion = axeDep.version ?? 'missing'
+  const vnuVersion = vnuDep.version ?? 'missing'
 
   const nu = await runNuQa({
     artifactRoot: root,
@@ -816,7 +1314,7 @@ async function runDeliveryQaOnce(artifactRoot: string, htmlRelativePath: string,
     html,
     qaRoot,
     javaBin: process.env.MEDIAOPS_QA_JAVA?.trim() || 'java',
-    vnuVersion,
+    vnuDep,
   })
   const browser = await runBrowserQa({ artifactRoot: root, htmlPath, html, qaRoot, playwrightVersion, axeVersion, queueWaitMs })
   const htmlAfterQa = await artifactRef(root, htmlPath)

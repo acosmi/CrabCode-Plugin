@@ -25,15 +25,50 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      MIRROR_BASE: https://updates.acosmi.com/crabcode/plugins/crabcode-plugins-official
-      ARCHIVE_PREFIX: marketplaces/crabcode-plugins-official/
       FRESHNESS_SLO_SECONDS: 28800
 
     steps:
+      - name: Resolve and guard mirror audit coordinates (F13)
+        env:
+          CURRENT_REPO: ${{ github.repository }}
+          CANONICAL_PUBLISHER: ${{ vars.MIRROR_CANONICAL_PUBLISHER }}
+          CONFIGURED_BASE: ${{ vars.MIRROR_BASE }}
+          CONFIGURED_SUBDIR: ${{ vars.MIRROR_PLUGIN_SUBDIR }}
+        run: |
+          set -euo pipefail
+          CANONICAL="${CANONICAL_PUBLISHER:-acosmi/CrabCode-Plugin}"
+          if [ "${CURRENT_REPO}" = "${CANONICAL}" ]; then
+            SUBDIR="${CONFIGURED_SUBDIR:-crabcode-plugins-official}"
+            BASE="${CONFIGURED_BASE:-https://updates.acosmi.com/crabcode/plugins/${SUBDIR}}"
+          else
+            SUBDIR="${CONFIGURED_SUBDIR:-}"
+            BASE="${CONFIGURED_BASE:-}"
+            if [ -z "${BASE}" ] || [ -z "${SUBDIR}" ]; then
+              echo "::error::Non-canonical repo ${CURRENT_REPO} requires explicit vars.MIRROR_BASE and vars.MIRROR_PLUGIN_SUBDIR to audit an isolated mirror prefix."
+              exit 1
+            fi
+            if [ "${SUBDIR}" = "crabcode-plugins-official" ] || [[ "${BASE}" == *"crabcode-plugins-official"* ]]; then
+              echo "::error::Non-canonical repo ${CURRENT_REPO} must not audit the canonical crabcode-plugins-official prefix."
+              exit 1
+            fi
+          fi
+          case "${SUBDIR}" in
+            "" | -* | *[!a-z0-9-]*)
+              echo "::error::Invalid MIRROR_PLUGIN_SUBDIR '${SUBDIR}': must match ^[a-z0-9][a-z0-9-]*$"
+              exit 1
+              ;;
+          esac
+          {
+            echo "MIRROR_BASE=${BASE%/}"
+            echo "ARCHIVE_PREFIX=marketplaces/${SUBDIR}/"
+          } >> "${GITHUB_ENV}"
+          echo "Auditing ${CURRENT_REPO} against ${BASE%/} (prefix marketplaces/${SUBDIR}/)"
+
       - name: Resolve the latest successful main CI release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          CURRENT_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           RUNS="${RUNNER_TEMP}/ci-runs.json"
@@ -41,7 +76,7 @@ jobs:
             -H 'Accept: application/vnd.github+json' \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -o "${RUNS}" \
-            'https://api.github.com/repos/acosmi/CrabCode-Plugin/actions/workflows/ci.yml/runs?branch=main&per_page=100'
+            "https://api.github.com/repos/${CURRENT_REPO}/actions/workflows/ci.yml/runs?branch=main&per_page=100"
           read -r SHA CI_URL < <(python3 - "${RUNS}" <<'PY'
           import json, re, sys
           runs = json.load(open(sys.argv[1], encoding="utf-8")).get("workflow_runs", [])
@@ -152,7 +187,7 @@ jobs:
           set -euo pipefail
           WORK="${RUNNER_TEMP}/mirror-audit"
           mkdir -p "${WORK}"
-          FAIL_HINT="Run: gh workflow run publish-to-cn-mirror.yml -R acosmi/CrabCode-Plugin --ref main"
+          FAIL_HINT="Run: gh workflow run publish-to-cn-mirror.yml -R ${{ github.repository }} --ref main"
           fetch() {
             curl -fsSL --proto '=https' --proto-redir '=https' \
               --retry 5 --retry-all-errors --connect-timeout 10 --max-time 120 "$@"

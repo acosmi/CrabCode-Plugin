@@ -17,7 +17,7 @@ afterEach(async () => {
 async function connect(extraEnvironment: Record<string, string> = {}): Promise<Client> {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ['--no-env-file', '--cwd', pluginRoot, resolve(pluginRoot, 'dist/bootstrap.js')],
+    args: ['--no-install', '--no-env-file', '--cwd', pluginRoot, resolve(pluginRoot, 'dist/bootstrap.js')],
     cwd: pluginRoot,
     env: {
       ...process.env,
@@ -47,6 +47,8 @@ describe('MCP stdio contract', () => {
     expect(byName.get('renderFrames')?.annotations?.openWorldHint).toBe(true)
     expect(byName.get('lintFrame')?.annotations?.readOnlyHint).toBe(true)
     expect(byName.get('lintFrame')?.annotations?.title).toBe('Lint Video Frame')
+    expect(byName.get('previewFrame')?.annotations?.destructiveHint).toBe(false)
+    expect(byName.get('previewFrame')?.annotations?.openWorldHint).toBe(false)
     expect(byName.get('renderFrames')?.inputSchema.required).toContain('confirmed')
 
     const result = await connected.callTool({
@@ -140,4 +142,47 @@ describe('MCP stdio contract', () => {
     const second = performance.now() - t1
     console.log(`[measure] doctor first=${first.toFixed(0)}ms second=${second.toFixed(0)}ms`)
   }, 120_000)
+
+  test('dist/bootstrap.js emits exclusively valid JSON-RPC on stdout and redirects console.* to stderr (F3)', async () => {
+    const { spawnSync } = await import('node:child_process')
+    const { readFileSync } = await import('node:fs')
+    const bootstrapSource = readFileSync(resolve(pluginRoot, 'dist/bootstrap.js'), 'utf8')
+    expect(bootstrapSource).toContain('console.log')
+    expect(bootstrapSource).toContain('console.info')
+    expect(bootstrapSource).toContain('console.debug')
+    expect(bootstrapSource).toContain('console.warn')
+    expect(bootstrapSource).not.toContain('process.stdout.write')
+
+    const initMsg = `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'f3-test', version: '1.0.0' } },
+    })}\n`
+    const proc = spawnSync(
+      process.execPath,
+      ['--no-install', '--no-env-file', '--cwd', pluginRoot, resolve(pluginRoot, 'dist/bootstrap.js')],
+      {
+        cwd: pluginRoot,
+        env: {
+          PATH: process.env.PATH ?? '',
+          HOME: process.env.HOME ?? tmpdir(),
+          TMPDIR: process.env.TMPDIR ?? tmpdir(),
+          CRABCODE_PLUGIN_ROOT: pluginRoot,
+          CRABCODE_PLUGIN_DATA: resolve(tmpdir(), 'crabcode-html-video-f3-test'),
+        },
+        input: initMsg,
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    )
+    expect(proc.status).toBe(0)
+    const stdoutLines = proc.stdout.split('\n').filter((line) => line.trim().length > 0)
+    expect(stdoutLines.length).toBeGreaterThanOrEqual(1)
+    for (const line of stdoutLines) {
+      const parsed = JSON.parse(line) as { jsonrpc?: string; id?: number }
+      expect(parsed.jsonrpc).toBe('2.0')
+    }
+    expect(proc.stderr).toContain('html-video: MCP server ready')
+  })
 })

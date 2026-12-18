@@ -5,7 +5,7 @@
   "type": "module",
   "bin": "./src/server.ts",
   "scripts": {
-    "start": "bun install --no-summary && bun src/server.ts",
+    "start": "bun --no-install --no-env-file src/server.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "build": "bun build src/server.ts --outdir dist --target bun --format esm"

@@ -1,4 +1,5 @@
 import { writeFileSync, existsSync, rmSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { wrapFrameAsComposition, lintFrameHtml } from '@crabcode/seek-shim'
 import { ok, fail, type Envelope } from '../envelope.ts'
@@ -6,7 +7,7 @@ import { browsersDir, safeOutputPath, safeWorkFile } from '../paths.ts'
 import { previewFrameInputSchema, validationMessage } from '../contracts.ts'
 import {
   resolveBrowserPath,
-  resolveFfmpegPath,
+  resolveFfmpegPathDetailed,
   probeProducer,
   reserveOutputFile,
   validateProducerBaseUrl,
@@ -27,9 +28,9 @@ export const inputSchema = previewFrameInputSchema
 export const annotations = {
   title: 'Create Video Frame Preview',
   readOnlyHint: false,
-  destructiveHint: true,
+  destructiveHint: false,
   idempotentHint: false,
-  openWorldHint: true,
+  openWorldHint: false,
 }
 
 export async function handler(raw: unknown, context: ToolContext = {}): Promise<Envelope> {
@@ -60,12 +61,14 @@ export async function handler(raw: unknown, context: ToolContext = {}): Promise<
   let mp4Path: string | undefined
   if (args.render) {
     mp4Path = safeOutputPath(`${id}.mp4`)
-    const remoteMode = process.env.CRABCODE_HTML_VIDEO_RENDER_MODE === 'remote'
+    const remoteMode =
+      (process.env.CRABCODE_HTML_VIDEO_RENDER_MODE || process.env.WROKCODE_HTML_VIDEO_RENDER_MODE) === 'remote'
     const producerHeaders = producerRequestHeaders()
     let producerUrl: string | undefined
     let browserPath: string | undefined
     if (remoteMode) {
-      const configured = process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL
+      const configured =
+        process.env.CRABCODE_HTML_VIDEO_PRODUCER_URL || process.env.WROKCODE_HTML_VIDEO_PRODUCER_URL
       if (!configured) return fail('producer_unavailable', 'remote mode requires CRABCODE_HTML_VIDEO_PRODUCER_URL')
       try {
         producerUrl = validateProducerBaseUrl(configured)
@@ -119,7 +122,10 @@ export async function handler(raw: unknown, context: ToolContext = {}): Promise<
       } else {
         process.env.HYPERFRAMES_BROWSER_PATH = browserPath!
         process.env.PRODUCER_HEADLESS_SHELL_PATH = browserPath!
-        process.env.HYPERFRAMES_FFMPEG_PATH = resolveFfmpegPath()
+        const resolvedFfmpeg = resolveFfmpegPathDetailed()
+        if (resolvedFfmpeg.probe?.ok && isAbsolute(resolvedFfmpeg.path)) {
+          process.env.HYPERFRAMES_FFMPEG_PATH = resolvedFfmpeg.path
+        }
         const { renderHtmlWithProducer } = await import('@crabcode/multi-segment')
         await renderHtmlWithProducer({
           html: wrapped.html,

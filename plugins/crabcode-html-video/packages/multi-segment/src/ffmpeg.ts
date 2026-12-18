@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { accessSync, constants, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { EXTERNAL_BINARY_PROBE_TIMEOUT_MS } from './probeTimeout.ts'
@@ -52,7 +52,7 @@ interface ProbedBinary {
  * render.
  */
 export function resolveFfmpegPathDetailed(): FfmpegResolveResult {
-  const envValue = firstEnvValue('HYPERFRAMES_FFMPEG_PATH', 'CRABCODE_FFMPEG_PATH', 'FFMPEG_PATH')
+  const envValue = firstEnvValue('HYPERFRAMES_FFMPEG_PATH', 'CRABCODE_FFMPEG_PATH', 'WROKCODE_FFMPEG_PATH', 'FFMPEG_PATH')
   const cached = ffmpegCache
   // doctor, renderFrames and previewFrame all write the resolved path back into
   // HYPERFRAMES_FFMPEG_PATH. That changes the env without changing the answer,
@@ -71,12 +71,17 @@ export function resolveFfmpegPath(): string {
 }
 
 export function resolveFfprobePath(): string {
-  const envValue = firstEnvValue('HYPERFRAMES_FFPROBE_PATH', 'CRABCODE_FFPROBE_PATH', 'FFPROBE_PATH')
+  const envValue = firstEnvValue('HYPERFRAMES_FFPROBE_PATH', 'CRABCODE_FFPROBE_PATH', 'WROKCODE_FFPROBE_PATH', 'FFPROBE_PATH')
   const cached = ffprobeCache
   if (cached && envValue === cached.envValue) return cached.path
   const path = computeFfprobePath(envValue)
   ffprobeCache = { envValue, path }
   return path
+}
+
+export function resetFfmpegCacheForTest(): void {
+  ffmpegCache = null
+  ffprobeCache = null
 }
 
 let ffmpegCache: { envValue: string; result: FfmpegResolveResult } | null = null
@@ -90,35 +95,80 @@ function firstEnvValue(...names: string[]): string {
   return ''
 }
 
+function isRunnableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false
+    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function findRunnableOnPath(name: string): ProbedBinary | null {
+  const rawPath = process.env.PATH || process.env.Path || ''
+  if (!rawPath) return null
+  const extensions =
+    process.platform === 'win32'
+      ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM')
+          .split(';')
+          .map((ext) => ext.trim())
+          .filter(Boolean)
+      : ['']
+  const seen = new Set<string>()
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue
+    for (const ext of extensions) {
+      const candidateName =
+        ext && !name.toLowerCase().endsWith(ext.toLowerCase()) ? `${name}${ext}` : name
+      const fullPath = resolve(dir, candidateName)
+      if (seen.has(fullPath)) continue
+      seen.add(fullPath)
+      if (!isRunnableFile(fullPath)) continue
+      const probed = probeCandidate(fullPath)
+      if (probed) return probed
+    }
+  }
+  return null
+}
+
 function computeFfmpegPath(envValue: string): FfmpegResolveResult {
-  if (envValue && existsSync(envValue)) {
-    const fromEnv = probeCandidate(envValue)
-    if (fromEnv) return fromEnv
+  if (envValue) {
+    const candidate = isAbsolute(envValue) ? envValue : resolve(envValue)
+    if (existsSync(candidate)) {
+      const fromEnv = probeCandidate(candidate)
+      if (fromEnv) return fromEnv
+    }
   }
 
   const fromStatic = resolvePackageBinary('ffmpeg-static')
   if (fromStatic) return fromStatic
 
-  // Prefer a runnable system binary; skip broken dylib links.
-  const fromPath = probeCandidate('ffmpeg')
+  // Prefer a runnable system binary resolved to an absolute path so downstream
+  // @hyperframes/producer checks (`isAbsolute(HYPERFRAMES_FFMPEG_PATH)` / `existsSync`)
+  // never break on a bare 'ffmpeg' token.
+  const fromPath = findRunnableOnPath('ffmpeg')
   if (fromPath) return fromPath
-  // Last resort: still return the name so error messages mention it
+  // Last resort: still return the name so error messages mention it, with probe: null.
   return { path: 'ffmpeg', probe: null }
 }
 
 function computeFfprobePath(envValue: string): string {
-  if (envValue && existsSync(envValue) && canRunBinary(envValue)) return envValue
+  if (envValue) {
+    const candidate = isAbsolute(envValue) ? envValue : resolve(envValue)
+    if (existsSync(candidate) && canRunBinary(candidate)) return candidate
+  }
 
-  const fromStatic = resolvePackageBinary('ffprobe-static')
-  if (fromStatic) return fromStatic.path
-
-  // Prefer sibling of ffmpeg when env points at a full path
+  // Prefer sibling of ffmpeg when ffmpeg resolved to an absolute path.
+  // Never probe undeclared optional packages such as ffprobe-static (audit F2).
   const ffmpeg = resolveFfmpegPath()
-  if (ffmpeg !== 'ffmpeg' && existsSync(ffmpeg)) {
+  if (isAbsolute(ffmpeg) && existsSync(ffmpeg)) {
     const sibling = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
     if (sibling !== ffmpeg && existsSync(sibling) && canRunBinary(sibling)) return sibling
   }
-  if (canRunBinary('ffprobe')) return 'ffprobe'
+
+  const fromPath = findRunnableOnPath('ffprobe')
+  if (fromPath) return fromPath.path
   // Marker for probeDurationSec to fall back to ffmpeg -i parsing
   return ''
 }

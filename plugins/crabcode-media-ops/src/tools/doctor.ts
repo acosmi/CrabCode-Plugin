@@ -6,9 +6,15 @@ import { resolveDataDir, ensureDir } from '../storage.ts'
 import { VERSION } from '../domain.ts'
 import { describePrincipal, isSecondHumanGate, principalHasRole, serviceActorCovers, toolRolePolicies, type TrustedPrincipal } from '../identity.ts'
 import { existsSync } from 'node:fs'
-import { writeFile, unlink, readFile } from 'node:fs/promises'
+import { writeFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  probeChromiumRuntime,
+  probeJavaRuntime,
+  resolveQaDependency,
+  type ResolvedQaDependency,
+} from '../qa/delivery-qa.ts'
 
 export const name = 'mediaops.doctor'
 export const description =
@@ -16,15 +22,23 @@ export const description =
 
 export const inputSchema = {}
 
-type DependencyProbe = { installed: boolean; version: string | null; detail?: string }
+type PackageProbeView = {
+  installed: boolean
+  version: string | null
+  requiredVersion: string
+  versionMatched: boolean
+  source: string | null
+  detail?: string
+}
 
-async function probePackage(specifier: string): Promise<DependencyProbe> {
-  try {
-    const resolved = import.meta.resolve(`${specifier}/package.json`)
-    const parsed = JSON.parse(await readFile(fileURLToPath(resolved), 'utf8')) as { version?: unknown }
-    return { installed: true, version: typeof parsed.version === 'string' ? parsed.version : null }
-  } catch (error) {
-    return { installed: false, version: null, detail: error instanceof Error ? error.message.slice(0, 200) : String(error) }
+function summarizePackageProbe(dep: ResolvedQaDependency): PackageProbeView {
+  return {
+    installed: dep.installed,
+    version: dep.version,
+    requiredVersion: dep.expectedVersion,
+    versionMatched: dep.versionMatched,
+    source: dep.source,
+    ...(dep.detail ? { detail: dep.detail } : {}),
   }
 }
 
@@ -52,23 +66,47 @@ export async function handler(_args: Record<string, never> = {}, principal?: Tru
   // entry IS dist/server.js itself.
   const distributionPresent = runningFromDistribution || existsSync(join(entryPath, '..', '..', '..', 'dist', 'server.js'))
 
-  const [playwright, axe, vnu] = await Promise.all([
-    probePackage('@playwright/test'),
-    probePackage('@axe-core/playwright'),
-    probePackage('vnu-jar'),
+  const [playwright, axe, vnu, java] = await Promise.all([
+    resolveQaDependency('@playwright/test'),
+    resolveQaDependency('@axe-core/playwright'),
+    resolveQaDependency('vnu-jar'),
+    probeJavaRuntime(),
   ])
-  const javaOnPath = Boolean(Bun.which('java'))
-  const fullQaReady = playwright.installed && axe.installed && vnu.installed && javaOnPath
+  const chromium = await probeChromiumRuntime(playwright)
+
+  for (const rejection of new Set([...playwright.rejectedRoots, ...axe.rejectedRoots, ...vnu.rejectedRoots])) {
+    warnings.push(rejection)
+  }
+
+  const missingOrDrifted: string[] = []
+  if (!playwright.installed || !playwright.versionMatched) {
+    missingOrDrifted.push(`@playwright/test@${playwright.expectedVersion}`)
+  }
+  if (!axe.installed || !axe.versionMatched) {
+    missingOrDrifted.push(`@axe-core/playwright@${axe.expectedVersion}`)
+  }
+  if (!vnu.installed || !vnu.versionMatched) {
+    missingOrDrifted.push(`vnu-jar@${vnu.expectedVersion}`)
+  }
+  if (!java.installed || !java.versionMatched) {
+    missingOrDrifted.push(`Java>=${java.requiredMajor}`)
+  }
+  if (!chromium.installed || !chromium.versionMatched) {
+    missingOrDrifted.push(`Chromium@${chromium.requiredVersion}`)
+  }
+
+  const fullQaReady = missingOrDrifted.length === 0
   const qaReadiness = {
     staticMode: 'always available (MEDIAOPS_QA_MODE=static): byte/security checks with static evidence',
     fullMode: fullQaReady
       ? 'ready: Nu + Playwright/Chromium + axe automated QA can run'
-      : 'DEPENDENCY_NOT_READY: install @playwright/test, @axe-core/playwright, vnu-jar and a Java runtime to run full delivery QA',
+      : `DEPENDENCY_NOT_READY: missing or version-mismatched heavy QA dependencies (${missingOrDrifted.join(', ')})`,
     dependencies: {
-      '@playwright/test': playwright,
-      '@axe-core/playwright': axe,
-      'vnu-jar': vnu,
-      java: { installed: javaOnPath, version: null, detail: javaOnPath ? undefined : 'no `java` on PATH (required by the Nu HTML checker)' },
+      '@playwright/test': summarizePackageProbe(playwright),
+      '@axe-core/playwright': summarizePackageProbe(axe),
+      'vnu-jar': summarizePackageProbe(vnu),
+      java,
+      chromium,
     },
   }
 

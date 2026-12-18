@@ -2,7 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { PINNED_CHROME_VERSION, resolveBrowserPath } from './browser.ts'
+import {
+  CHROME_NAMES,
+  PINNED_CHROME_VERSION,
+  ensureBrowser,
+  findBinary,
+  resolveBrowserPath,
+  systemBrowserCandidates,
+} from './browser.ts'
 
 // The stub has to be spawnable as argv[0]; a shebang script is the cheapest way
 // to get that, which is why the source-specific cases are POSIX-only. The
@@ -100,6 +107,83 @@ describe('browser resolution', () => {
         expect(resolved.probe).toBeNull()
       }
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  posixTest('cache hit finds Windows chrome-headless-shell.exe and rejects drifted browser version (F15)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'crab-browser-win-'))
+    try {
+      const winStub = join(root, 'cache', PINNED_CHROME_VERSION, 'win64', 'chrome-headless-shell.exe')
+      writeChromeStub(winStub)
+      const found = findBinary(join(root, 'cache'), CHROME_NAMES, PINNED_CHROME_VERSION)
+      expect(found?.path).toBe(winStub)
+      expect(found?.probe.versionLine).toContain(PINNED_CHROME_VERSION)
+
+      const driftDir = join(root, 'drift-cache')
+      const driftStub = join(driftDir, PINNED_CHROME_VERSION, 'chrome-headless-shell')
+      mkdirSync(dirname(driftStub), { recursive: true })
+      writeFileSync(driftStub, '#!/bin/sh\necho "Chromium 148.0.0.1"\n', { mode: 0o755 })
+      chmodSync(driftStub, 0o755)
+      expect(findBinary(driftDir, CHROME_NAMES, PINNED_CHROME_VERSION)).toBeNull()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('systemBrowserCandidates includes Windows standard Chrome install locations (F15)', () => {
+    const win = systemBrowserCandidates('win32', {
+      ProgramFiles: 'C:\\Program Files',
+      'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+      LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local',
+    })
+    expect(win.pathNames).toContain('chrome')
+    expect(win.pathNames).toContain('chrome-headless-shell')
+    expect(win.absolutePaths.some((p) => p.includes('Program Files') && p.endsWith('chrome.exe'))).toBe(true)
+    expect(win.absolutePaths.some((p) => p.includes('Program Files (x86)') && p.endsWith('chrome.exe'))).toBe(true)
+    expect(win.absolutePaths.some((p) => p.includes('Local') && p.endsWith('chrome.exe'))).toBe(true)
+  })
+
+  test('ensureBrowser fails closed on unsupported platform (linux-arm64) and tampered archive digest (F17)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'crab-browser-integrity-'))
+    let server: ReturnType<typeof Bun.serve> | undefined
+    try {
+      const unsupported = await withResolutionEnv({ PATH: '' }, () =>
+        ensureBrowser({
+          cacheDir: join(root, 'unsupported-cache'),
+          platform: 'linux-arm64',
+          forceDownload: true,
+          log: () => {},
+        }),
+      )
+      expect(unsupported.path).toBeNull()
+      expect(unsupported.message).toContain('no pinned SHA-256 digest')
+
+      server = Bun.serve({
+        port: 0,
+        fetch() {
+          return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4]), {
+            headers: { 'content-type': 'application/zip' },
+          })
+        },
+      })
+      const tampered = await withResolutionEnv({ PATH: '' }, () =>
+        ensureBrowser({
+          cacheDir: join(root, 'tampered-cache'),
+          platform: 'linux64',
+          mirrorBase: `http://127.0.0.1:${server!.port}`,
+          forceDownload: true,
+          expectedDigestOverride: {
+            sha256: '0000000000000000000000000000000000000000000000000000000000000000',
+            byteLength: 8,
+          },
+          log: () => {},
+        }),
+      )
+      expect(tampered.path).toBeNull()
+      expect(tampered.message).toContain('integrity check failed')
+    } finally {
+      server?.stop(true)
       rmSync(root, { recursive: true, force: true })
     }
   })

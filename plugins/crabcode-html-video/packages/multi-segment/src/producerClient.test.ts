@@ -3,12 +3,22 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
-import { probeProducer, renderViaProducerHttp, validateProducerBaseUrl } from './producerClient.ts'
+import {
+  classifyProducerIp,
+  probeProducer,
+  renderViaProducerHttp,
+  setProducerDnsResolverForTest,
+  unwrapIpv4MappedIp,
+  validateProducerBaseUrl,
+} from './producerClient.ts'
 
 let server: ReturnType<typeof Bun.serve> | undefined
 afterEach(() => {
   server?.stop(true)
   server = undefined
+  setProducerDnsResolverForTest(null)
+  delete process.env.CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER
+  delete process.env.WROKCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER
 })
 
 describe('validateProducerBaseUrl', () => {
@@ -111,5 +121,59 @@ describe('validateProducerBaseUrl', () => {
     } finally {
       rmSync(outputPath, { force: true })
     }
+  })
+
+  test('allows custom ports, permanently blocks metadata/special IPv4/IPv6/mapped ranges, and gates private IPs (F17)', () => {
+    expect(validateProducerBaseUrl('https://render.example.com:8443')).toBe('https://render.example.com:8443')
+    expect(validateProducerBaseUrl('http://localhost.:7788')).toBe('http://localhost.:7788')
+    expect(unwrapIpv4MappedIp('::ffff:169.254.169.254')).toBe('169.254.169.254')
+    expect(unwrapIpv4MappedIp('::ffff:a9fe:a9fe')).toBe('169.254.169.254')
+    expect(classifyProducerIp('::ffff:169.254.169.254')).toBe('forbidden')
+    expect(classifyProducerIp('::ffff:a9fe:a9fe')).toBe('forbidden')
+    expect(classifyProducerIp('fe80::1')).toBe('forbidden')
+    expect(classifyProducerIp('2001::1')).toBe('forbidden')
+    expect(classifyProducerIp('2002:a9fe:a9fe::1')).toBe('forbidden')
+
+    for (const forbiddenUrl of [
+      'https://169.254.169.254',
+      'https://[::ffff:169.254.169.254]',
+      'https://[fe80::1]',
+      'https://0.0.0.0',
+      'https://[2001::1]',
+      'https://[2002:a9fe:a9fe::1]',
+      'https://10.0.0.8:8443',
+      'https://100.64.0.1:8443',
+      'https://192.168.1.10:8443',
+      'https://[fc00::1]:8443',
+    ]) {
+      expect(() => validateProducerBaseUrl(forbiddenUrl), forbiddenUrl).toThrow()
+    }
+
+    process.env.CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER = '1'
+    expect(validateProducerBaseUrl('https://10.0.0.8:8443')).toBe('https://10.0.0.8:8443')
+    expect(validateProducerBaseUrl('https://100.64.0.1:8443')).toBe('https://100.64.0.1:8443')
+    // Cloud metadata and link-local remain permanently blocked even with private opt-in.
+    expect(() => validateProducerBaseUrl('https://169.254.169.254')).toThrow()
+    expect(() => validateProducerBaseUrl('https://[::ffff:169.254.169.254]')).toThrow()
+    expect(() => validateProducerBaseUrl('https://[fe80::1]')).toThrow()
+  })
+
+  test('blocks DNS rebinding to metadata/loopback/private IPs and rejects HTTP 302 redirects (F17)', async () => {
+    setProducerDnsResolverForTest(async () => [{ address: '169.254.169.254', family: 4 }])
+    const metaProbe = await probeProducer('https://rebind.example.com:8443', 1000)
+    expect(metaProbe.ok).toBe(false)
+
+    setProducerDnsResolverForTest(async () => [{ address: '127.0.0.1', family: 4 }])
+    const loopbackProbe = await probeProducer('https://evil.example.com:8443', 1000)
+    expect(loopbackProbe.ok).toBe(false)
+
+    server = Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } })
+      },
+    })
+    const redirectProbe = await probeProducer(`http://127.0.0.1:${server.port}`, 1000)
+    expect(redirectProbe.ok).toBe(false)
   })
 })

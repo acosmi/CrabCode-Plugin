@@ -10572,17 +10572,502 @@ var init_zod = __esm(() => {
   init_external();
 });
 
+// src/storage.ts
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "crypto";
+import { existsSync, mkdirSync, readFileSync } from "fs";
+import { mkdir } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
+function resolveDataDir() {
+  const fromEnv = process.env.MEDIAOPS_DATA_DIR;
+  if (fromEnv && fromEnv.trim())
+    return { dir: fromEnv, usedFallback: false };
+  return { dir: FALLBACK_DIR, usedFallback: true };
+}
+function dataDir() {
+  return resolveDataDir().dir;
+}
+function storageWarnings() {
+  const warnings = [];
+  if (resolveDataDir().usedFallback)
+    warnings.push("MEDIAOPS_DATA_DIR is not set; using a temporary directory. Stored data is not durable across restarts.");
+  if (process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT === "I_ACCEPT_UNVERIFIED_HISTORY") {
+    warnings.push("Unverified legacy JSONL import is explicitly enabled; records are re-chained on import, but their pre-migration history cannot be authenticated.");
+  }
+  return warnings;
+}
+async function ensureDir(dir) {
+  if (!existsSync(dir))
+    await mkdir(dir, { recursive: true });
+}
+function databasePath() {
+  return join(dataDir(), SQLITE_FILE);
+}
+function codeUnitCompare(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+function canonicalize(value) {
+  if (Array.isArray(value))
+    return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([left], [right]) => codeUnitCompare(left, right)).map(([key, item]) => [key, canonicalize(item)]));
+  }
+  return value;
+}
+function hashRecord(record3) {
+  return createHash("sha256").update(JSON.stringify(canonicalize(record3))).digest("hex");
+}
+function openDatabase() {
+  mkdirSync(dataDir(), { recursive: true });
+  const database = new Database(databasePath(), { create: true, strict: true });
+  database.exec(`
+    PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
+    PRAGMA foreign_keys = ON;
+    PRAGMA synchronous = FULL;
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS records (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+      collection TEXT NOT NULL,
+      id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      previous_record_hash TEXT,
+      record_hash TEXT,
+      entity_key TEXT,
+      entity_version INTEGER,
+      payload TEXT NOT NULL,
+      UNIQUE(collection, entity_key, entity_version)
+    );
+    CREATE INDEX IF NOT EXISTS records_collection_sequence
+      ON records(collection, sequence);
+    CREATE INDEX IF NOT EXISTS records_collection_id
+      ON records(collection, id);
+    CREATE INDEX IF NOT EXISTS records_collection_entity
+      ON records(collection, entity_key, entity_version);
+    CREATE TABLE IF NOT EXISTS collection_heads (
+      collection TEXT PRIMARY KEY,
+      record_hash TEXT NOT NULL,
+      record_count INTEGER NOT NULL CHECK(record_count > 0)
+    );
+    CREATE TABLE IF NOT EXISTS entity_heads (
+      collection TEXT NOT NULL,
+      entity_key TEXT NOT NULL,
+      entity_version INTEGER NOT NULL CHECK(entity_version > 0),
+      record_hash TEXT NOT NULL,
+      PRIMARY KEY(collection, entity_key)
+    );
+    CREATE TABLE IF NOT EXISTS entity_leases (
+      collection TEXT NOT NULL,
+      entity_key TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      acquired_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY(collection, entity_key)
+    );
+    CREATE TABLE IF NOT EXISTS storage_migrations (
+      migration_key TEXT PRIMARY KEY,
+      completed_at TEXT NOT NULL,
+      imported_records INTEGER NOT NULL
+    );
+  `);
+  const integrity = database.query("PRAGMA quick_check(1)").get();
+  if (!integrity || integrity.quick_check !== "ok") {
+    database.close();
+    throw new StorageCorruptionError(`SQLite quick_check failed: ${integrity?.quick_check ?? "no result"}`);
+  }
+  return database;
+}
+function legacyCollectionPath(collection) {
+  return join(dataDir(), `${collection}.jsonl`);
+}
+function legacyHeadPath(collection) {
+  return join(dataDir(), `${collection}.head.json`);
+}
+function parseStoredLine(collection, line, index) {
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch (error2) {
+    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is malformed JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is not a JSON object.`);
+  }
+  const record3 = parsed;
+  if (typeof record3.id !== "string" || typeof record3.createdAt !== "string") {
+    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is missing id or createdAt.`);
+  }
+  return record3;
+}
+function verifyRecordSequence(collection, records, expectedHead) {
+  let previousNewHash = null;
+  for (const [index, record3] of records.entries()) {
+    if (record3.recordHash !== undefined) {
+      if (!/^[a-f0-9]{64}$/.test(record3.recordHash)) {
+        throw new StorageCorruptionError(`${collection} record ${index + 1} has an invalid recordHash.`);
+      }
+      const { recordHash, ...payload } = record3;
+      const actual = hashRecord(payload);
+      if (actual !== recordHash) {
+        throw new StorageCorruptionError(`${collection} record ${index + 1} failed recordHash verification.`);
+      }
+      if ((record3.previousRecordHash ?? null) !== previousNewHash) {
+        throw new StorageCorruptionError(`${collection} record ${index + 1} breaks the record hash chain.`);
+      }
+      previousNewHash = recordHash;
+    } else if (previousNewHash !== null) {
+      throw new StorageCorruptionError(`${collection} record ${index + 1} is unhashed after hashed records began.`);
+    }
+  }
+  if (previousNewHash !== null) {
+    if (!expectedHead || expectedHead.record_hash !== previousNewHash || expectedHead.record_count !== records.length) {
+      throw new StorageCorruptionError(`${collection} head does not match the record tail/count.`);
+    }
+  } else if (expectedHead) {
+    throw new StorageCorruptionError(`${collection} has a head record but no hashed records.`);
+  }
+}
+function readLegacyRecords(collection) {
+  const path = legacyCollectionPath(collection);
+  const headPath = legacyHeadPath(collection);
+  if (!existsSync(path)) {
+    if (existsSync(headPath))
+      throw new StorageCorruptionError(`${collection} legacy head exists but its JSONL file is missing.`);
+    return { records: [], head: null, historyVerified: true };
+  }
+  const records = readFileSync(path, "utf8").split(`
+`).map((line, index) => ({ line, index })).filter(({ line }) => line.trim()).map(({ line, index }) => parseStoredLine(collection, line, index));
+  let head = null;
+  if (existsSync(headPath)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(headPath, "utf8"));
+    } catch (error2) {
+      throw new StorageCorruptionError(`${collection} legacy head is malformed (${error2 instanceof Error ? error2.message : String(error2)}).`);
+    }
+    if (!parsed || typeof parsed !== "object" || parsed.collection !== collection || typeof parsed.recordHash !== "string" || !Number.isInteger(parsed.recordCount)) {
+      throw new StorageCorruptionError(`${collection} legacy head has an invalid shape.`);
+    }
+    head = { record_hash: parsed.recordHash, record_count: parsed.recordCount };
+  }
+  verifyRecordSequence(collection, records, head);
+  const historyVerified = records.every((record3) => typeof record3.recordHash === "string");
+  if (!historyVerified && process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT !== "I_ACCEPT_UNVERIFIED_HISTORY") {
+    throw new StorageCorruptionError(`${collection} legacy JSONL contains records without a verifiable hash chain. Refuse automatic import; inspect and back up the data, then set MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT=I_ACCEPT_UNVERIFIED_HISTORY only if accepting unauthenticated pre-migration history.`);
+  }
+  return { records, head, historyVerified };
+}
+function legacyEntity(collection, record3, versions2) {
+  const candidate = collection === "content" ? record3.contentId : collection === "approvals" ? record3.approvalId : collection === "originality-scans" ? record3.scanId : collection === "delivery-manifests" ? record3.deliveryId : null;
+  if (typeof candidate !== "string" || !candidate)
+    return null;
+  const explicit = collection === "content" && Number.isInteger(record3.revision) ? Number(record3.revision) : null;
+  const next = explicit ?? (versions2.get(candidate) ?? 0) + 1;
+  versions2.set(candidate, next);
+  return { entityKey: candidate, entityVersion: next };
+}
+function ensureLegacyImported(database, collection) {
+  const key = `legacy-jsonl-v1:${collection}`;
+  const done = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
+  if (done)
+    return;
+  const legacy = readLegacyRecords(collection);
+  const migrate = database.transaction(() => {
+    const recheck = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
+    if (recheck)
+      return;
+    const existing = database.query("SELECT COUNT(*) AS count FROM records WHERE collection = ?").get(collection)?.count ?? 0;
+    if (existing > 0 && legacy.records.length > 0) {
+      throw new StorageCorruptionError(`${collection} has both unmigrated JSONL and SQLite records.`);
+    }
+    if (existing === 0 && legacy.records.length > 0) {
+      const versions2 = new Map;
+      const insert = database.prepare(`
+        INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      let migratedHead = legacy.head;
+      let migratedPreviousHash = null;
+      for (const original of legacy.records) {
+        let record3 = original;
+        if (!legacy.historyVerified) {
+          const clean = { ...original };
+          delete clean.previousRecordHash;
+          delete clean.recordHash;
+          const base = { ...clean, previousRecordHash: migratedPreviousHash };
+          const recordHash = hashRecord(base);
+          record3 = { ...base, recordHash };
+          migratedPreviousHash = recordHash;
+        }
+        const entity = legacyEntity(collection, record3, versions2);
+        insert.run(collection, record3.id, record3.createdAt, record3.previousRecordHash ?? null, record3.recordHash ?? null, entity?.entityKey ?? null, entity?.entityVersion ?? null, JSON.stringify(record3));
+        if (entity && record3.recordHash) {
+          database.run(`
+            INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, entity_key) DO UPDATE SET
+              entity_version = excluded.entity_version,
+              record_hash = excluded.record_hash
+          `, [collection, entity.entityKey, entity.entityVersion, record3.recordHash]);
+        }
+      }
+      if (!legacy.historyVerified && migratedPreviousHash) {
+        migratedHead = { record_hash: migratedPreviousHash, record_count: legacy.records.length };
+      }
+      if (migratedHead) {
+        database.run("INSERT INTO collection_heads(collection, record_hash, record_count) VALUES (?, ?, ?)", [collection, migratedHead.record_hash, migratedHead.record_count]);
+      }
+    }
+    database.run("INSERT INTO storage_migrations(migration_key, completed_at, imported_records) VALUES (?, ?, ?)", [key, new Date().toISOString(), legacy.records.length]);
+  });
+  migrate.immediate();
+}
+function readAllFromDatabase(database, collection) {
+  const rows = database.query(`
+    SELECT sequence, id, previous_record_hash, record_hash, entity_key, entity_version, payload
+    FROM records WHERE collection = ? ORDER BY sequence ASC
+  `).all(collection);
+  const records = rows.map((row, index) => {
+    let record3;
+    try {
+      record3 = JSON.parse(row.payload);
+    } catch (error2) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has malformed payload JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
+    }
+    if (!record3 || typeof record3 !== "object" || Array.isArray(record3) || record3.id !== row.id) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} payload/id mismatch.`);
+    }
+    if ((record3.previousRecordHash ?? null) !== row.previous_record_hash || (record3.recordHash ?? null) !== row.record_hash) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} hash columns do not match its payload.`);
+    }
+    if (row.entity_key === null !== (row.entity_version === null)) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has a partial entity binding.`);
+    }
+    if (row.entity_version !== null && (!Number.isInteger(row.entity_version) || row.entity_version < 1)) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has an invalid entity version.`);
+    }
+    if (typeof record3.createdAt !== "string") {
+      throw new StorageCorruptionError(`${collection} SQLite row ${index + 1} is missing createdAt.`);
+    }
+    return record3;
+  });
+  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
+  verifyRecordSequence(collection, records, head);
+  return records;
+}
+function closeSafely(database) {
+  try {
+    database.close();
+  } catch {}
+}
+function appendRecordInDatabase(database, collection, record3, guard) {
+  const all = readAllFromDatabase(database, collection);
+  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
+  if (guard) {
+    database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [new Date().toISOString()]);
+    if (guard.requireNoLease) {
+      const lease = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
+      if (lease)
+        throw new StorageLeaseError(`${collection}/${guard.entityKey} is leased by ${lease.owner} until ${lease.expires_at}.`);
+    }
+    const current = database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
+    const actualVersion = current?.entity_version ?? null;
+    if (actualVersion !== guard.expectedEntityVersion) {
+      throw new StorageConflictError(`${collection}/${guard.entityKey} expected entity version ${guard.expectedEntityVersion ?? "none"}, current is ${actualVersion ?? "none"}.`);
+    }
+  }
+  const previousRecordHash = head?.record_hash ?? null;
+  const clean = { ...record3 };
+  delete clean.recordHash;
+  delete clean.previousRecordHash;
+  const base = {
+    ...clean,
+    id: typeof clean.id === "string" ? clean.id : randomUUID(),
+    createdAt: typeof clean.createdAt === "string" ? clean.createdAt : new Date().toISOString(),
+    previousRecordHash
+  };
+  const recordHash = hashRecord(base);
+  const stored = { ...base, recordHash };
+  const entityVersion = guard ? guard.entityVersion ?? (guard.expectedEntityVersion ?? 0) + 1 : null;
+  if (guard && entityVersion !== (guard.expectedEntityVersion ?? 0) + 1) {
+    throw new StorageConflictError(`${collection}/${guard.entityKey} entity versions must advance exactly once.`);
+  }
+  database.run(`
+    INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    collection,
+    stored.id,
+    stored.createdAt,
+    stored.previousRecordHash ?? null,
+    recordHash,
+    guard?.entityKey ?? null,
+    entityVersion,
+    JSON.stringify(stored)
+  ]);
+  database.run(`
+    INSERT INTO collection_heads(collection, record_hash, record_count)
+    VALUES (?, ?, ?)
+    ON CONFLICT(collection) DO UPDATE SET
+      record_hash = excluded.record_hash,
+      record_count = excluded.record_count
+  `, [collection, recordHash, all.length + 1]);
+  if (guard) {
+    database.run(`
+      INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(collection, entity_key) DO UPDATE SET
+        entity_version = excluded.entity_version,
+        record_hash = excluded.record_hash
+    `, [collection, guard.entityKey, entityVersion, recordHash]);
+  }
+  return stored;
+}
+async function appendRecordsAtomically(entries) {
+  if (!entries.length)
+    return [];
+  const database = openDatabase();
+  try {
+    for (const collection of [...new Set(entries.map((entry) => entry.collection))].sort())
+      ensureLegacyImported(database, collection);
+    let output = [];
+    const append = database.transaction(() => {
+      output = entries.map((entry) => appendRecordInDatabase(database, entry.collection, entry.record, entry.guard));
+    });
+    append.immediate();
+    return output;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function listRecords(collection, filter) {
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    const all = readAllFromDatabase(database, collection);
+    if (!filter)
+      return all;
+    const keys = Object.keys(filter);
+    return all.filter((record3) => keys.every((key) => record3[key] === filter[key]));
+  } finally {
+    closeSafely(database);
+  }
+}
+async function getRecord(collection, id) {
+  const all = await listRecords(collection);
+  return all.find((record3) => record3.id === id) ?? null;
+}
+async function getEntityVersion(collection, entityKey) {
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    readAllFromDatabase(database, collection);
+    return database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, entityKey)?.entity_version ?? null;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function acquireEntityLease(collection, entityKey, owner, ttlMs = 30000) {
+  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
+    throw new Error("lease ttl must be between 1 and 300 seconds");
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    let lease = null;
+    const acquire = database.transaction(() => {
+      const now = new Date;
+      const acquiredAt = now.toISOString();
+      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [acquiredAt]);
+      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, entityKey);
+      if (current)
+        return;
+      database.run("INSERT INTO entity_leases(collection, entity_key, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?)", [collection, entityKey, owner, acquiredAt, expiresAt]);
+      lease = { collection, entityKey, owner, acquiredAt, expiresAt };
+    });
+    acquire.immediate();
+    return lease;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function renewEntityLease(collection, entityKey, owner, ttlMs = 30000) {
+  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
+    throw new Error("lease ttl must be between 1 and 300 seconds");
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    let lease = null;
+    const renew = database.transaction(() => {
+      const now = new Date;
+      const nowIso = now.toISOString();
+      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [nowIso]);
+      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?").get(collection, entityKey, owner);
+      if (!current)
+        return;
+      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+      database.run("UPDATE entity_leases SET expires_at = ? WHERE collection = ? AND entity_key = ? AND owner = ?", [expiresAt, collection, entityKey, owner]);
+      lease = { collection, entityKey, owner, acquiredAt: current.acquired_at, expiresAt };
+    });
+    renew.immediate();
+    return lease;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function releaseEntityLease(collection, entityKey, owner) {
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    let released = false;
+    const release = database.transaction(() => {
+      const result = database.run("DELETE FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?", [collection, entityKey, owner]);
+      released = result.changes === 1;
+    });
+    release.immediate();
+    return released;
+  } finally {
+    closeSafely(database);
+  }
+}
+var StorageCorruptionError, StorageConflictError, StorageLeaseError, FALLBACK_DIR, SQLITE_FILE = "mediaops.sqlite", BUSY_TIMEOUT_MS = 1e4;
+var init_storage = __esm(() => {
+  StorageCorruptionError = class StorageCorruptionError extends Error {
+    code = "STORAGE_CORRUPT";
+    constructor(message) {
+      super(message);
+      this.name = "StorageCorruptionError";
+    }
+  };
+  StorageConflictError = class StorageConflictError extends Error {
+    code = "STORAGE_CONFLICT";
+    constructor(message) {
+      super(message);
+      this.name = "StorageConflictError";
+    }
+  };
+  StorageLeaseError = class StorageLeaseError extends Error {
+    code = "STORAGE_ENTITY_LEASED";
+    constructor(message) {
+      super(message);
+      this.name = "StorageLeaseError";
+    }
+  };
+  FALLBACK_DIR = join(tmpdir(), "crabcode-media-ops-data");
+});
+
 // package.json
 var package_default;
 var init_package = __esm(() => {
   package_default = {
     name: "crabcode-media-ops-mcp",
-    version: "0.4.5",
+    version: "0.4.6",
+    packageManager: "bun@1.3.11",
     license: "Apache-2.0",
     type: "module",
     bin: "./dist/server.js",
     scripts: {
-      start: "bun --no-env-file dist/server.js",
+      start: "bun --no-install --no-env-file dist/server.js",
       typecheck: "tsc --noEmit && bun run typecheck:qa-cli",
       "typecheck:qa-cli": "tsc --noEmit --allowImportingTsExtensions --exactOptionalPropertyTypes false --lib ES2022,DOM --module ESNext --moduleResolution Bundler --noFallthroughCasesInSwitch --noImplicitOverride --skipLibCheck --strict --target ES2022 --types bun-types scripts/render-release-fixture.ts scripts/check-installed.ts scripts/check-distribution.ts playwright.config.ts",
       test: "MEDIAOPS_QA_MODE=static bun test --timeout 60000 --max-concurrency 8 $(find tests -maxdepth 1 -name '*.test.ts' ! -name '*.qa.test.ts' | sort)",
@@ -28652,24 +29137,24 @@ var init_renderer = __esm(() => {
 });
 
 // src/qa/artifacts.ts
-import { createHash as createHash7 } from "crypto";
-import { readFile as readFile3, writeFile as writeFile2 } from "fs/promises";
-import { extname, relative as relative2, resolve as resolve2, sep } from "path";
+import { createHash as createHash4 } from "crypto";
+import { readFile, writeFile } from "fs/promises";
+import { extname, relative, resolve, sep } from "path";
 function sha256Bytes(bytes) {
-  return createHash7("sha256").update(bytes).digest("hex");
+  return createHash4("sha256").update(bytes).digest("hex");
 }
 async function writeJson(path2, value) {
-  await writeFile2(path2, `${JSON.stringify(value, null, 2)}
+  await writeFile(path2, `${JSON.stringify(value, null, 2)}
 `, "utf8");
 }
 async function artifactRef(artifactRoot, path2) {
-  const root5 = resolve2(artifactRoot);
-  const absolutePath = resolve2(path2);
-  const relativePath = relative2(root5, absolutePath);
+  const root5 = resolve(artifactRoot);
+  const absolutePath = resolve(path2);
+  const relativePath = relative(root5, absolutePath);
   if (!relativePath || relativePath === ".." || relativePath.startsWith(`..${sep}`) || relativePath.startsWith(sep)) {
     throw new Error(`QA artifact path escapes artifactRoot: ${absolutePath}`);
   }
-  const bytes = await readFile3(absolutePath);
+  const bytes = await readFile(absolutePath);
   return {
     relativePath: relativePath.split(sep).join("/"),
     absolutePath,
@@ -28691,24 +29176,455 @@ var init_artifacts = __esm(() => {
 
 // src/qa/delivery-qa.ts
 import { spawn } from "child_process";
+import { existsSync as existsSync3 } from "fs";
 import { createServer } from "http";
 import { createRequire } from "module";
-import { mkdir as mkdir2, readFile as readFile4, realpath as realpath2, rm, stat, unlink as unlink2, writeFile as writeFile3 } from "fs/promises";
+import { lstat, mkdir as mkdir2, readFile as readFile2, realpath, rm, stat, unlink, writeFile as writeFile2 } from "fs/promises";
 import { tmpdir as tmpdir2 } from "os";
-import { dirname, extname as extname2, isAbsolute as isAbsolute2, join as join5, relative as relative3, resolve as resolve3, sep as sep2 } from "path";
-async function loadChromium() {
+import { dirname, extname as extname2, isAbsolute, join as join4, relative as relative2, resolve as resolve2, sep as sep2 } from "path";
+import { fileURLToPath as fileURLToPath2, pathToFileURL } from "url";
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function derivePluginRoot() {
+  const entryPath = fileURLToPath2(import.meta.url);
+  if (/[\\/]dist[\\/]server\.js$/.test(entryPath))
+    return resolve2(dirname(entryPath), "..");
+  return resolve2(dirname(entryPath), "..", "..");
+}
+function qaCandidateRoots() {
+  const envRoot = process.env.MEDIAOPS_QA_RUNTIME_DIR?.trim();
+  if (envRoot) {
+    return [{ source: "env:MEDIAOPS_QA_RUNTIME_DIR", rawPath: resolve2(envRoot), external: true }];
+  }
+  const roots = [];
+  const dataDirInfo = resolveDataDir();
+  if (!dataDirInfo.usedFallback) {
+    roots.push({
+      source: "data-dir:qa-runtime",
+      rawPath: resolve2(dataDirInfo.dir, "qa-runtime"),
+      external: true
+    });
+  }
+  roots.push({
+    source: "plugin-root",
+    rawPath: derivePluginRoot(),
+    external: false
+  });
+  return roots;
+}
+async function assertSafePosixEntry(targetPath, label) {
+  if (process.platform === "win32" || typeof process.getuid !== "function")
+    return null;
+  const info = await stat(targetPath);
+  const currentUid = process.getuid();
+  if (info.uid !== currentUid) {
+    return `${label} (${targetPath}) is owned by uid ${info.uid}, expected ${currentUid}.`;
+  }
+  if ((info.mode & 18) !== 0) {
+    return `${label} (${targetPath}) is group- or world-writable (mode 0${(info.mode & 511).toString(8)}).`;
+  }
+  return null;
+}
+async function validateCandidateRoot(candidate) {
+  let lst;
   try {
-    return (await import("@playwright/test")).chromium;
+    lst = await lstat(candidate.rawPath);
   } catch (error2) {
-    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @playwright/test is not installed in this distribution (${errorMessage(error2)})`);
+    if (error2?.code === "ENOENT")
+      return { realRoot: null, rejection: null };
+    return { realRoot: null, rejection: `Rejected ${candidate.source}: ${errorMessage(error2)}` };
+  }
+  if (candidate.external) {
+    if (lst.isSymbolicLink()) {
+      return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): external QA runtime root must not be a symlink.` };
+    }
+    if (!lst.isDirectory()) {
+      return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): external QA runtime root is not a directory.` };
+    }
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      const currentUid = process.getuid();
+      if (lst.uid !== currentUid) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): directory is owned by uid ${lst.uid}, expected ${currentUid}.` };
+      }
+      if ((lst.mode & 18) !== 0) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${candidate.rawPath}): directory is group- or world-writable (mode 0${(lst.mode & 511).toString(8)}).` };
+      }
+    }
+    const nmPath = join4(candidate.rawPath, "node_modules");
+    try {
+      const nmLst = await lstat(nmPath);
+      if (nmLst.isSymbolicLink()) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${nmPath}): node_modules must not be a symlink.` };
+      }
+      if (!nmLst.isDirectory()) {
+        return { realRoot: null, rejection: `Rejected ${candidate.source} (${nmPath}): node_modules is not a directory.` };
+      }
+      const nmSecurity = await assertSafePosixEntry(nmPath, `${candidate.source}/node_modules`);
+      if (nmSecurity)
+        return { realRoot: null, rejection: `Rejected ${nmSecurity}` };
+    } catch (error2) {
+      if (error2?.code !== "ENOENT") {
+        return { realRoot: null, rejection: `Rejected ${candidate.source}/node_modules: ${errorMessage(error2)}` };
+      }
+    }
+  }
+  const realRoot = await realpath(candidate.rawPath);
+  return { realRoot, rejection: null };
+}
+async function resolvePackageInRoot(packageName, candidate, realRoot) {
+  const expectedVersion = QA_PACKAGE_VERSIONS[packageName];
+  const req = createRequire(join4(realRoot, "package.json"));
+  let rawPkgJsonPath = null;
+  try {
+    rawPkgJsonPath = req.resolve(`${packageName}/package.json`);
+  } catch {
+    const directPkgJson = join4(realRoot, "node_modules", ...packageName.split("/"), "package.json");
+    if (existsSync3(directPkgJson)) {
+      rawPkgJsonPath = directPkgJson;
+    } else {
+      try {
+        let current = dirname(req.resolve(packageName));
+        while (isInside(realRoot, current)) {
+          const probe = join4(current, "package.json");
+          try {
+            const parsed = JSON.parse(await readFile2(probe, "utf8"));
+            if (parsed.name === packageName) {
+              rawPkgJsonPath = probe;
+              break;
+            }
+          } catch {}
+          const parent = dirname(current);
+          if (parent === current)
+            break;
+          current = parent;
+        }
+      } catch {
+        return { dep: null, rejection: null };
+      }
+    }
+  }
+  if (!rawPkgJsonPath)
+    return { dep: null, rejection: null };
+  let realPkgJson;
+  try {
+    realPkgJson = await realpath(rawPkgJsonPath);
+  } catch {
+    return { dep: null, rejection: null };
+  }
+  if (!isInside(realRoot, realPkgJson)) {
+    const escapedDirect = existsSync3(join4(realRoot, "node_modules", ...packageName.split("/")));
+    return {
+      dep: null,
+      rejection: candidate.external && escapedDirect ? `Rejected ${candidate.source}: ${packageName} resolves outside root (${realPkgJson}).` : null
+    };
+  }
+  if (candidate.external) {
+    const pkgSecurity = await assertSafePosixEntry(realPkgJson, `${candidate.source}/${packageName}/package.json`);
+    if (pkgSecurity)
+      return { dep: null, rejection: `Rejected ${pkgSecurity}` };
+  }
+  let version2 = null;
+  try {
+    const parsed = JSON.parse(await readFile2(realPkgJson, "utf8"));
+    if (parsed.name && parsed.name !== packageName) {
+      return { dep: null, rejection: `Rejected ${candidate.source}: ${realPkgJson} declares name ${String(parsed.name)}, expected ${packageName}.` };
+    }
+    version2 = typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : null;
+  } catch (error2) {
+    return { dep: null, rejection: `Rejected ${candidate.source}: unreadable ${packageName}/package.json (${errorMessage(error2)}).` };
+  }
+  let realEntry = null;
+  let realJar = null;
+  if (packageName === "vnu-jar") {
+    const jarCandidate = join4(dirname(realPkgJson), "build", "dist", "vnu.jar");
+    try {
+      realJar = await realpath(jarCandidate);
+      const jarStat = await stat(realJar);
+      if (!jarStat.isFile()) {
+        return { dep: null, rejection: `Rejected ${candidate.source}: vnu.jar is not a regular file.` };
+      }
+      if (!isInside(realRoot, realJar)) {
+        return { dep: null, rejection: `Rejected ${candidate.source}: vnu.jar resolves outside root (${realJar}).` };
+      }
+      if (candidate.external) {
+        const jarSecurity = await assertSafePosixEntry(realJar, `${candidate.source}/vnu.jar`);
+        if (jarSecurity)
+          return { dep: null, rejection: `Rejected ${jarSecurity}` };
+      }
+    } catch {
+      return {
+        dep: {
+          packageName,
+          expectedVersion,
+          installed: false,
+          version: version2,
+          versionMatched: false,
+          source: candidate.source,
+          rootPath: realRoot,
+          packageJsonPath: realPkgJson,
+          entryPath: null,
+          jarPath: null,
+          detail: `vnu-jar ${version2 ?? "unknown"} in ${candidate.source} is missing build/dist/vnu.jar.`,
+          rejectedRoots: []
+        },
+        rejection: null
+      };
+    }
+  } else {
+    try {
+      const resolvedEntry = req.resolve(packageName);
+      realEntry = await realpath(resolvedEntry);
+    } catch (error2) {
+      return {
+        dep: {
+          packageName,
+          expectedVersion,
+          installed: false,
+          version: version2,
+          versionMatched: false,
+          source: candidate.source,
+          rootPath: realRoot,
+          packageJsonPath: realPkgJson,
+          entryPath: null,
+          detail: `Cannot resolve entry for ${packageName} in ${candidate.source}: ${errorMessage(error2)}`,
+          rejectedRoots: []
+        },
+        rejection: null
+      };
+    }
+    if (!isInside(realRoot, realEntry)) {
+      return { dep: null, rejection: `Rejected ${candidate.source}: ${packageName} entry resolves outside root (${realEntry}).` };
+    }
+    if (candidate.external) {
+      const entrySecurity = await assertSafePosixEntry(realEntry, `${candidate.source}/${packageName} entry`);
+      if (entrySecurity)
+        return { dep: null, rejection: `Rejected ${entrySecurity}` };
+    }
+  }
+  const versionMatched = version2 === expectedVersion;
+  return {
+    dep: {
+      packageName,
+      expectedVersion,
+      installed: true,
+      version: version2,
+      versionMatched,
+      source: candidate.source,
+      rootPath: realRoot,
+      packageJsonPath: realPkgJson,
+      entryPath: realEntry,
+      ...packageName === "vnu-jar" ? { jarPath: realJar } : {},
+      ...versionMatched ? {} : { detail: `Expected ${packageName} ${expectedVersion}, found ${version2 ?? "unknown"} in ${candidate.source}.` },
+      rejectedRoots: []
+    },
+    rejection: null
+  };
+}
+async function resolveQaDependency(packageName) {
+  const expectedVersion = QA_PACKAGE_VERSIONS[packageName];
+  const rejectedRoots = [];
+  let firstMismatch = null;
+  for (const candidate of qaCandidateRoots()) {
+    const validated = await validateCandidateRoot(candidate);
+    if (validated.rejection) {
+      rejectedRoots.push(validated.rejection);
+      continue;
+    }
+    if (!validated.realRoot)
+      continue;
+    const resolved = await resolvePackageInRoot(packageName, candidate, validated.realRoot);
+    if (resolved.rejection) {
+      rejectedRoots.push(resolved.rejection);
+      continue;
+    }
+    if (!resolved.dep)
+      continue;
+    if (resolved.dep.installed && resolved.dep.versionMatched) {
+      return { ...resolved.dep, rejectedRoots };
+    }
+    if (!firstMismatch)
+      firstMismatch = resolved.dep;
+  }
+  if (firstMismatch) {
+    return { ...firstMismatch, rejectedRoots };
+  }
+  return {
+    packageName,
+    expectedVersion,
+    installed: false,
+    version: null,
+    versionMatched: false,
+    source: null,
+    rootPath: null,
+    packageJsonPath: null,
+    entryPath: null,
+    ...packageName === "vnu-jar" ? { jarPath: null } : {},
+    detail: rejectedRoots.length > 0 ? `${packageName} not found in any trusted QA runtime root (${rejectedRoots.join(" ")})` : `${packageName}@${expectedVersion} is not installed in MEDIAOPS_QA_RUNTIME_DIR, ${"${CRABCODE_PLUGIN_DATA}/qa-runtime"}, or plugin root.`,
+    rejectedRoots
+  };
+}
+async function loadChromium() {
+  const dep = await resolveQaDependency("@playwright/test");
+  if (!dep.installed || !dep.entryPath) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @playwright/test is not installed (${dep.detail ?? "missing"})`);
+  }
+  if (!dep.versionMatched) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY Expected @playwright/test ${REQUIRED_PLAYWRIGHT_VERSION}, found ${dep.version} (${dep.source}).`);
+  }
+  try {
+    const mod = await import(pathToFileURL(dep.entryPath).href);
+    const chromium = mod.chromium ?? mod.default?.chromium;
+    if (!chromium)
+      throw new Error("module did not export chromium");
+    return chromium;
+  } catch (error2) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY failed to load @playwright/test (${errorMessage(error2)})`);
   }
 }
 async function loadAxeBuilder() {
-  try {
-    return (await import("@axe-core/playwright")).default;
-  } catch (error2) {
-    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @axe-core/playwright is not installed in this distribution (${errorMessage(error2)})`);
+  const dep = await resolveQaDependency("@axe-core/playwright");
+  if (!dep.installed || !dep.entryPath) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY @axe-core/playwright is not installed (${dep.detail ?? "missing"})`);
   }
+  if (!dep.versionMatched) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY Expected @axe-core/playwright ${REQUIRED_AXE_VERSION}, found ${dep.version} (${dep.source}).`);
+  }
+  try {
+    const mod = await import(pathToFileURL(dep.entryPath).href);
+    const builder = mod.default?.default ?? mod.default ?? mod.AxeBuilder;
+    if (!builder)
+      throw new Error("module did not export AxeBuilder");
+    return builder;
+  } catch (error2) {
+    throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY failed to load @axe-core/playwright (${errorMessage(error2)})`);
+  }
+}
+async function probeJavaRuntime(javaBinOverride) {
+  const rawBin = (javaBinOverride ?? process.env.MEDIAOPS_QA_JAVA?.trim()) || "java";
+  const executable = isAbsolute(rawBin) ? existsSync3(rawBin) ? rawBin : null : Bun.which(rawBin) ?? null;
+  if (!executable) {
+    return {
+      installed: false,
+      executable: null,
+      version: null,
+      major: null,
+      requiredMajor: REQUIRED_JAVA_MAJOR,
+      versionMatched: false,
+      detail: `Java executable "${rawBin}" not found on PATH (Nu ${REQUIRED_VNU_VERSION} requires Java ${REQUIRED_JAVA_MAJOR}+).`
+    };
+  }
+  const probe = await runCommand([executable, "-version"], process.cwd(), 5000, 65536);
+  const firstLine = (probe.stderr || probe.stdout).trim().split(/\r?\n/)[0]?.trim() || null;
+  if (probe.spawnError || probe.timedOut || probe.signal || probe.exitCode !== 0 || !firstLine) {
+    const reason = probe.spawnError ?? (probe.timedOut ? "java -version timed out after 5s" : null) ?? (probe.signal ? `terminated by signal ${probe.signal}` : null) ?? `exited with code ${probe.exitCode}`;
+    return {
+      installed: true,
+      executable,
+      version: firstLine,
+      major: null,
+      requiredMajor: REQUIRED_JAVA_MAJOR,
+      versionMatched: false,
+      detail: `Java version probe failed: ${reason}.`
+    };
+  }
+  const major = javaMajor(firstLine);
+  const versionMatched = major !== null && major >= REQUIRED_JAVA_MAJOR;
+  return {
+    installed: true,
+    executable,
+    version: firstLine,
+    major,
+    requiredMajor: REQUIRED_JAVA_MAJOR,
+    versionMatched,
+    ...versionMatched ? {} : { detail: `Nu ${REQUIRED_VNU_VERSION} requires Java ${REQUIRED_JAVA_MAJOR}+; found ${firstLine}.` }
+  };
+}
+async function probeChromiumRuntime(playwrightDep) {
+  let executablePath = process.env.MEDIAOPS_QA_CHROMIUM_EXECUTABLE?.trim() || "";
+  if (!executablePath) {
+    const pw = playwrightDep ?? await resolveQaDependency("@playwright/test");
+    if (!pw.installed || !pw.versionMatched || !pw.entryPath) {
+      return {
+        installed: false,
+        executablePath: null,
+        version: null,
+        requiredVersion: REQUIRED_CHROMIUM_VERSION,
+        versionMatched: false,
+        detail: `@playwright/test ${REQUIRED_PLAYWRIGHT_VERSION} is not ready; cannot resolve Chromium executable.`
+      };
+    }
+    try {
+      const mod = await import(pathToFileURL(pw.entryPath).href);
+      const chromium = mod.chromium ?? mod.default?.chromium;
+      executablePath = typeof chromium?.executablePath === "function" ? String(chromium.executablePath() ?? "").trim() : "";
+    } catch (error2) {
+      return {
+        installed: false,
+        executablePath: null,
+        version: null,
+        requiredVersion: REQUIRED_CHROMIUM_VERSION,
+        versionMatched: false,
+        detail: `Failed to resolve Playwright Chromium path: ${errorMessage(error2)}`
+      };
+    }
+  }
+  if (!executablePath) {
+    return {
+      installed: false,
+      executablePath: null,
+      version: null,
+      requiredVersion: REQUIRED_CHROMIUM_VERSION,
+      versionMatched: false,
+      detail: "No Chromium executable path configured or resolved."
+    };
+  }
+  try {
+    const info = await stat(executablePath);
+    if (!info.isFile()) {
+      return {
+        installed: false,
+        executablePath,
+        version: null,
+        requiredVersion: REQUIRED_CHROMIUM_VERSION,
+        versionMatched: false,
+        detail: `Chromium path is not a regular file: ${executablePath}`
+      };
+    }
+  } catch {
+    return {
+      installed: false,
+      executablePath,
+      version: null,
+      requiredVersion: REQUIRED_CHROMIUM_VERSION,
+      versionMatched: false,
+      detail: `Bundled Chromium ${REQUIRED_CHROMIUM_VERSION} binary is missing at ${executablePath}. Run "./node_modules/.bin/playwright install chromium" (or "bunx playwright@${REQUIRED_PLAYWRIGHT_VERSION} install chromium").`
+    };
+  }
+  const probe = await runCommand([executablePath, "--version"], process.cwd(), 5000, 65536);
+  const combined = `${probe.stdout}
+${probe.stderr}`.trim();
+  const firstLine = combined.split(/\r?\n/).find((line) => line.trim())?.trim() || null;
+  if (probe.spawnError || probe.timedOut || probe.signal || probe.exitCode !== 0 || !firstLine) {
+    const reason = probe.spawnError ?? (probe.timedOut ? "chromium --version timed out after 5s" : null) ?? (probe.signal ? `terminated by signal ${probe.signal}` : null) ?? `exited with code ${probe.exitCode}`;
+    return {
+      installed: true,
+      executablePath,
+      version: firstLine,
+      requiredVersion: REQUIRED_CHROMIUM_VERSION,
+      versionMatched: false,
+      detail: `Chromium version probe failed: ${reason}.`
+    };
+  }
+  const versionMatched = REQUIRED_CHROMIUM_VERSION_REGEX.test(combined);
+  return {
+    installed: true,
+    executablePath,
+    version: firstLine,
+    requiredVersion: REQUIRED_CHROMIUM_VERSION,
+    versionMatched,
+    ...versionMatched ? {} : { detail: `Expected Chromium ${REQUIRED_CHROMIUM_VERSION}, found "${firstLine}" at ${executablePath}.` }
+  };
 }
 function isInfraErrorMessage(message) {
   return /ENOENT|ECONNREFUSED|EAGAIN|ETIMEDOUT|Failed to connect|browserType\.launch|Target closed|Protocol error|Cannot find (?:package|module)|DEPENDENCY_NOT_READY/i.test(message);
@@ -28717,21 +29633,21 @@ async function acquireCrossProcessLock() {
   const started = Date.now();
   while (true) {
     try {
-      await writeFile3(CROSS_PROCESS_LOCK_PATH, `${process.pid}
+      await writeFile2(CROSS_PROCESS_LOCK_PATH, `${process.pid}
 ${Date.now()}
 `, { flag: "wx" });
       return async () => {
-        await unlink2(CROSS_PROCESS_LOCK_PATH).catch(() => {
+        await unlink(CROSS_PROCESS_LOCK_PATH).catch(() => {
           return;
         });
       };
     } catch {
       try {
-        const raw2 = await readFile4(CROSS_PROCESS_LOCK_PATH, "utf8");
+        const raw2 = await readFile2(CROSS_PROCESS_LOCK_PATH, "utf8");
         const stamped = Number(raw2.split(`
 `)[1] ?? "");
         if (Number.isFinite(stamped) && Date.now() - stamped > CROSS_PROCESS_LOCK_STALE_MS) {
-          await unlink2(CROSS_PROCESS_LOCK_PATH).catch(() => {
+          await unlink(CROSS_PROCESS_LOCK_PATH).catch(() => {
             return;
           });
           continue;
@@ -28808,42 +29724,17 @@ function errorMessage(error2) {
   return error2 instanceof Error ? error2.message : String(error2);
 }
 function javaMajor(versionLine) {
-  const match = versionLine.match(/version\s+"(?:(\d+)\.)?(\d+)/i);
+  const match = versionLine.match(/version\s+"(\d+)(?:\.(\d+))?/i);
   if (!match)
     return null;
-  const major = Number(match[1] ?? match[2]);
-  return Number.isInteger(major) ? major : null;
-}
-async function resolvePackageJson(packageName) {
-  try {
-    return require2.resolve(`${packageName}/package.json`);
-  } catch {
-    let current = dirname(require2.resolve(packageName));
-    while (true) {
-      const candidate = join5(current, "package.json");
-      try {
-        const parsed = JSON.parse(await readFile4(candidate, "utf8"));
-        if (parsed.name === packageName)
-          return candidate;
-      } catch {}
-      const parent = dirname(current);
-      if (parent === current)
-        break;
-      current = parent;
-    }
-    throw new Error(`Cannot locate package.json for ${packageName}.`);
+  const first = Number(match[1]);
+  if (first === 1 && match[2]) {
+    const legacy = Number(match[2]);
+    return Number.isInteger(legacy) ? legacy : null;
   }
+  return Number.isInteger(first) ? first : null;
 }
-async function packageVersion(packageName) {
-  const packageJsonPath = await resolvePackageJson(packageName);
-  const parsed = JSON.parse(await readFile4(packageJsonPath, "utf8"));
-  if (typeof parsed.version !== "string" || !parsed.version)
-    throw new Error(`${packageName} has no readable package version.`);
-  return parsed.version;
-}
-async function runCommand(command, cwd) {
-  const timeoutMs = 60000;
-  const maxOutputBytes = 8388608;
+async function runCommand(command, cwd, timeoutMs = 60000, maxOutputBytes = 8388608) {
   return await new Promise((resolveResult) => {
     let stdout = "";
     let stderr = "";
@@ -28897,11 +29788,11 @@ ${stderr}`]) {
   return null;
 }
 function isInside(root5, candidate) {
-  const rel = relative3(root5, candidate);
-  return rel === "" || !rel.startsWith(`..${sep2}`) && rel !== ".." && !isAbsolute2(rel);
+  const rel = relative2(root5, candidate);
+  return rel === "" || !rel.startsWith(`..${sep2}`) && rel !== ".." && !isAbsolute(rel);
 }
 async function resolveHtmlInput(artifactRoot, htmlRelativePath) {
-  if (!htmlRelativePath || isAbsolute2(htmlRelativePath) || htmlRelativePath.includes("\\")) {
+  if (!htmlRelativePath || isAbsolute(htmlRelativePath) || htmlRelativePath.includes("\\")) {
     throw new Error("htmlRelativePath must be a non-empty package-relative POSIX path.");
   }
   const segments = htmlRelativePath.split("/");
@@ -28910,8 +29801,8 @@ async function resolveHtmlInput(artifactRoot, htmlRelativePath) {
   }
   if (segments[0] === "qa")
     throw new Error("The HTML input may not live inside the generated qa directory.");
-  const root5 = await realpath2(resolve3(artifactRoot));
-  const htmlPath = await realpath2(resolve3(root5, htmlRelativePath));
+  const root5 = await realpath(resolve2(artifactRoot));
+  const htmlPath = await realpath(resolve2(root5, htmlRelativePath));
   if (!isInside(root5, htmlPath))
     throw new Error("htmlRelativePath resolves outside artifactRoot.");
   const info = await stat(htmlPath);
@@ -28924,8 +29815,8 @@ async function backgroundSnapshot(page) {
     const selectors = ["html", "body", "main", ".article-shell", "article.media-article"];
     const values2 = {};
     for (const selector of selectors) {
-      const element5 = document.querySelector(selector);
-      values2[selector] = element5 ? getComputedStyle(element5).backgroundColor : "missing";
+      const element3 = document.querySelector(selector);
+      values2[selector] = element3 ? getComputedStyle(element3).backgroundColor : "missing";
     }
     return { values: values2, allWhite: Object.values(values2).every((value) => value === white) };
   }, WHITE);
@@ -28933,11 +29824,11 @@ async function backgroundSnapshot(page) {
 async function overflowSnapshot(page) {
   return page.evaluate(() => {
     const root5 = document.documentElement;
-    const clippedTextElements = Array.from(document.querySelectorAll("body *")).filter((element5) => (element5.innerText ?? "").trim().length > 0).map((element5) => {
-      const style2 = getComputedStyle(element5);
-      const clippedX = style2.overflowX === "hidden" && element5.scrollWidth > element5.clientWidth + 1;
-      const clippedY = style2.overflowY === "hidden" && element5.scrollHeight > element5.clientHeight + 1;
-      return clippedX || clippedY ? { tag: element5.tagName.toLowerCase(), className: element5.className, overflowX: style2.overflowX, overflowY: style2.overflowY } : null;
+    const clippedTextElements = Array.from(document.querySelectorAll("body *")).filter((element3) => (element3.innerText ?? "").trim().length > 0).map((element3) => {
+      const style = getComputedStyle(element3);
+      const clippedX = style.overflowX === "hidden" && element3.scrollWidth > element3.clientWidth + 1;
+      const clippedY = style.overflowY === "hidden" && element3.scrollHeight > element3.clientHeight + 1;
+      return clippedX || clippedY ? { tag: element3.tagName.toLowerCase(), className: element3.className, overflowX: style.overflowX, overflowY: style.overflowY } : null;
     }).filter((item) => item !== null);
     return {
       clientWidth: root5.clientWidth,
@@ -28957,11 +29848,11 @@ async function waitForStablePage(page) {
       image3.loading = "eager";
     await Promise.all(images.map(async (image3) => {
       if (!image3.complete) {
-        await new Promise((resolve4, reject) => {
+        await new Promise((resolve3, reject) => {
           const timeout = window.setTimeout(() => reject(new Error(`Image load timed out: ${image3.currentSrc || image3.src}`)), 1e4);
           image3.addEventListener("load", () => {
             window.clearTimeout(timeout);
-            resolve4();
+            resolve3();
           }, { once: true });
           image3.addEventListener("error", () => {
             window.clearTimeout(timeout);
@@ -29027,21 +29918,21 @@ async function startArtifactServer(artifactRoot) {
         response.writeHead(403).end("Forbidden");
         return;
       }
-      const candidate = resolve3(artifactRoot, ...segments);
+      const candidate = resolve2(artifactRoot, ...segments);
       if (!isInside(artifactRoot, candidate)) {
         response.writeHead(403).end("Forbidden");
         return;
       }
       let actualPath;
       try {
-        actualPath = await realpath2(candidate);
+        actualPath = await realpath(candidate);
         if (!isInside(artifactRoot, actualPath) || !(await stat(actualPath)).isFile())
           throw new Error("Not a served file");
       } catch {
         response.writeHead(404).end("Not found");
         return;
       }
-      const bytes = request.method === "HEAD" ? null : await readFile4(actualPath);
+      const bytes = request.method === "HEAD" ? null : await readFile2(actualPath);
       response.writeHead(200, {
         "Content-Type": contentType(actualPath),
         "Content-Length": String((await stat(actualPath)).size),
@@ -29073,57 +29964,63 @@ async function startArtifactServer(artifactRoot) {
 }
 async function runNuQa(args) {
   const startedAt = new Date().toISOString();
-  const errors5 = [];
-  const vnuPackagePath = await resolvePackageJson("vnu-jar");
-  const jarPath = join5(dirname(vnuPackagePath), "build", "dist", "vnu.jar");
-  const jar = await artifactRef(dirname(jarPath), jarPath);
-  const javaProbe = await runCommand([args.javaBin, "-version"], args.artifactRoot);
+  const errors4 = [];
+  const vnuVersion = args.vnuDep.version ?? "missing";
+  const jarPath = args.vnuDep.jarPath ?? null;
+  let jar = null;
+  if (!args.vnuDep.installed || !jarPath) {
+    errors4.push(`DEPENDENCY_NOT_READY vnu-jar ${REQUIRED_VNU_VERSION} is not available: ${args.vnuDep.detail ?? "missing vnu.jar"}`);
+  } else if (!args.vnuDep.versionMatched || vnuVersion !== REQUIRED_VNU_VERSION) {
+    errors4.push(`Expected vnu-jar ${REQUIRED_VNU_VERSION}, found ${vnuVersion}. Refusing to execute unverified JAR.`);
+  } else {
+    jar = await artifactRef(dirname(jarPath), jarPath);
+  }
+  const javaProbe = await runCommand([args.javaBin, "-version"], args.artifactRoot, 5000, 65536);
   const javaVersion = javaProbe.exitCode === 0 ? (javaProbe.stderr || javaProbe.stdout).trim().split(/\r?\n/)[0] ?? null : null;
+  const major = javaVersion ? javaMajor(javaVersion) : null;
   if (javaProbe.spawnError)
-    errors5.push(`Java executable unavailable: ${javaProbe.spawnError}`);
+    errors4.push(`Java executable unavailable: ${javaProbe.spawnError}`);
   else if (javaProbe.timedOut)
-    errors5.push("Java version probe timed out.");
+    errors4.push("Java version probe timed out.");
   else if (javaProbe.signal)
-    errors5.push(`Java version probe ended by signal ${javaProbe.signal}.`);
+    errors4.push(`Java version probe ended by signal ${javaProbe.signal}.`);
   else if (javaProbe.outputLimitExceeded)
-    errors5.push("Java version probe exceeded the output limit.");
+    errors4.push("Java version probe exceeded the output limit.");
   else if (javaProbe.exitCode !== 0)
-    errors5.push(`Java version probe exited ${javaProbe.exitCode}: ${(javaProbe.stderr || javaProbe.stdout).trim()}`);
-  else if (javaVersion && (javaMajor(javaVersion) ?? 0) < 17)
-    errors5.push(`Nu ${REQUIRED_VNU_VERSION} requires Java 17 or newer; found ${javaVersion}.`);
+    errors4.push(`Java version probe exited ${javaProbe.exitCode}: ${(javaProbe.stderr || javaProbe.stdout).trim()}`);
+  else if ((major ?? 0) < REQUIRED_JAVA_MAJOR)
+    errors4.push(`Nu ${REQUIRED_VNU_VERSION} requires Java ${REQUIRED_JAVA_MAJOR} or newer; found ${javaVersion ?? "unknown"}.`);
   let runtimeProbe = null;
   let validation = null;
   let parsed = null;
-  if (javaVersion) {
+  if (errors4.length === 0 && jarPath) {
     runtimeProbe = await runCommand([args.javaBin, "-jar", jarPath, "--version"], args.artifactRoot);
     if (runtimeProbe.exitCode !== 0) {
-      errors5.push(`Nu runtime version probe failed: ${runtimeProbe.spawnError ?? (runtimeProbe.stderr || runtimeProbe.stdout).trim()}`);
+      errors4.push(`Nu runtime version probe failed: ${runtimeProbe.spawnError ?? (runtimeProbe.stderr || runtimeProbe.stdout).trim()}`);
     }
     validation = await runCommand([args.javaBin, "-jar", jarPath, "--format", "json", "--errors-only", args.htmlPath], args.artifactRoot);
     parsed = parseNuJson(validation.stdout, validation.stderr);
     if (validation.spawnError)
-      errors5.push(`Nu Html Checker could not start: ${validation.spawnError}`);
+      errors4.push(`Nu Html Checker could not start: ${validation.spawnError}`);
     if (validation.timedOut)
-      errors5.push("Nu Html Checker timed out after 60 seconds.");
+      errors4.push("Nu Html Checker timed out after 60 seconds.");
     if (validation.signal)
-      errors5.push(`Nu Html Checker ended by signal ${validation.signal}.`);
+      errors4.push(`Nu Html Checker ended by signal ${validation.signal}.`);
     if (validation.outputLimitExceeded)
-      errors5.push("Nu Html Checker exceeded the 8 MiB output limit.");
+      errors4.push("Nu Html Checker exceeded the 8 MiB output limit.");
     if (!parsed)
-      errors5.push("Nu Html Checker did not return parseable JSON output.");
+      errors4.push("Nu Html Checker did not return parseable JSON output.");
     if (validation.exitCode !== 0)
-      errors5.push(`Nu Html Checker reported exit code ${validation.exitCode}.`);
+      errors4.push(`Nu Html Checker reported exit code ${validation.exitCode}.`);
     if (parsed && parsed.messages.length > 0)
-      errors5.push(`Nu Html Checker reported ${parsed.messages.length} HTML error(s).`);
+      errors4.push(`Nu Html Checker reported ${parsed.messages.length} HTML error(s).`);
   }
   const runtimeVersion = runtimeProbe?.exitCode === 0 ? (runtimeProbe.stdout || runtimeProbe.stderr).trim() : null;
-  if (args.vnuVersion !== REQUIRED_VNU_VERSION)
-    errors5.push(`Expected vnu-jar ${REQUIRED_VNU_VERSION}, found ${args.vnuVersion}.`);
   if (runtimeVersion && !runtimeVersion.startsWith(REQUIRED_VNU_VERSION)) {
-    errors5.push(`Expected Nu runtime ${REQUIRED_VNU_VERSION}, found ${runtimeVersion}.`);
+    errors4.push(`Expected Nu runtime ${REQUIRED_VNU_VERSION}, found ${runtimeVersion}.`);
   }
-  const status = errors5.length === 0 ? "passed" : "failed";
-  const reportPath = join5(args.qaRoot, "nu-report.json");
+  const status = errors4.length === 0 ? "passed" : "failed";
+  const reportPath = join4(args.qaRoot, "nu-report.json");
   await writeJson(reportPath, {
     schemaVersion: "mediaops-nu-qa@1",
     status,
@@ -29133,18 +30030,18 @@ async function runNuQa(args) {
     tools: {
       javaExecutable: args.javaBin,
       javaVersion,
-      vnuPackageVersion: args.vnuVersion,
+      vnuPackageVersion: vnuVersion,
       vnuRuntimeVersion: runtimeVersion,
       jarPath,
-      jarSha256: jar.sha256,
-      jarByteSize: jar.byteSize
+      jarSha256: jar?.sha256 ?? null,
+      jarByteSize: jar?.byteSize ?? null
     },
     javaProbe,
     runtimeProbe,
     validation,
     messages: parsed?.messages ?? [],
     rawResult: parsed?.raw ?? null,
-    errors: errors5
+    errors: errors4
   });
   const report = await artifactRef(args.artifactRoot, reportPath);
   return {
@@ -29153,12 +30050,12 @@ async function runNuQa(args) {
     check: {
       id: "nu-html-validator",
       status,
-      detail: status === "passed" ? "Nu Html Checker returned valid JSON with zero HTML errors." : errors5.join(" "),
+      detail: status === "passed" ? "Nu Html Checker returned valid JSON with zero HTML errors." : errors4.join(" "),
       evidence: [report.relativePath]
     },
     javaVersion,
     runtimeVersion,
-    errors: errors5
+    errors: errors4
   };
 }
 async function addScreenshotEvidence(args) {
@@ -29174,8 +30071,8 @@ function addCheck(report, id, passed, detail, evidence) {
 }
 async function runBrowserQa(args) {
   ensureBrowserHooks();
-  const screenshotsRoot = join5(args.qaRoot, "screenshots");
-  const printRoot = join5(args.qaRoot, "print");
+  const screenshotsRoot = join4(args.qaRoot, "screenshots");
+  const printRoot = join4(args.qaRoot, "print");
   await mkdir2(screenshotsRoot, { recursive: true });
   await mkdir2(printRoot, { recursive: true });
   const startedMs = Date.now();
@@ -29223,7 +30120,7 @@ async function runBrowserQa(args) {
       reportData.errors.push(`Expected bundled Chromium ${REQUIRED_CHROMIUM_VERSION}, found ${reportData.tools.chromium}.`);
     }
     server = await startArtifactServer(args.artifactRoot);
-    const relativeHtml = relative3(args.artifactRoot, args.htmlPath).split(sep2).map(encodeURIComponent).join("/");
+    const relativeHtml = relative2(args.artifactRoot, args.htmlPath).split(sep2).map(encodeURIComponent).join("/");
     const htmlUrl = `http://127.0.0.1:${server.port}/${relativeHtml}`;
     const runWithBrowserBudget = async () => {
       for (const width of VIEWPORTS) {
@@ -29243,7 +30140,7 @@ async function runBrowserQa(args) {
             const axe = await new AxeBuilder({ page }).analyze();
             const screenshot = await addScreenshotEvidence({
               page,
-              path: join5(screenshotsRoot, `viewport-${width}-${colorScheme}.png`),
+              path: join4(screenshotsRoot, `viewport-${width}-${colorScheme}.png`),
               artifactRoot: args.artifactRoot,
               evidence: reportData.evidence
             });
@@ -29289,7 +30186,7 @@ async function runBrowserQa(args) {
         const textSpacingOverflow = await overflowSnapshot(page);
         const textSpacingShot = await addScreenshotEvidence({
           page,
-          path: join5(screenshotsRoot, "stress-text-spacing-375.png"),
+          path: join4(screenshotsRoot, "stress-text-spacing-375.png"),
           artifactRoot: args.artifactRoot,
           evidence: reportData.evidence
         });
@@ -29300,16 +30197,16 @@ async function runBrowserQa(args) {
         await waitForStablePage(page);
         await page.evaluate(() => {
           const elements = Array.from(document.querySelectorAll("h1,h2,h3,h4,p,li,a,blockquote,pre,code,th,td,figcaption"));
-          const sizes = elements.map((element5) => ({ element: element5, size: Number.parseFloat(getComputedStyle(element5).fontSize) }));
-          for (const { element: element5, size } of sizes) {
+          const sizes = elements.map((element3) => ({ element: element3, size: Number.parseFloat(getComputedStyle(element3).fontSize) }));
+          for (const { element: element3, size } of sizes) {
             if (Number.isFinite(size))
-              element5.style.setProperty("font-size", `${size * 2}px`, "important");
+              element3.style.setProperty("font-size", `${size * 2}px`, "important");
           }
         });
         const textZoomOverflow = await overflowSnapshot(page);
         const textZoomShot = await addScreenshotEvidence({
           page,
-          path: join5(screenshotsRoot, "stress-text-200-percent-375.png"),
+          path: join4(screenshotsRoot, "stress-text-200-percent-375.png"),
           artifactRoot: args.artifactRoot,
           evidence: reportData.evidence
         });
@@ -29328,15 +30225,15 @@ async function runBrowserQa(args) {
         const printBackground = await backgroundSnapshot(page);
         const printShot = await addScreenshotEvidence({
           page,
-          path: join5(screenshotsRoot, "print-media-dark-request.png"),
+          path: join4(screenshotsRoot, "print-media-dark-request.png"),
           artifactRoot: args.artifactRoot,
           evidence: reportData.evidence
         });
         addCheck(reportData, "print-background-white", printBackground.allWhite, printBackground.allWhite ? "Print media remains white when the browser requests dark color scheme." : JSON.stringify(printBackground.values), [printShot.relativePath]);
         for (const format of ["A4", "Letter"]) {
-          const pdfPath = join5(printRoot, `article-${format.toLowerCase()}.pdf`);
+          const pdfPath = join4(printRoot, `article-${format.toLowerCase()}.pdf`);
           await page.pdf({ path: pdfPath, format, printBackground: true, preferCSSPageSize: false });
-          const bytes = await readFile4(pdfPath);
+          const bytes = await readFile2(pdfPath);
           const pdf = await artifactRef(args.artifactRoot, pdfPath);
           reportData.evidence.push(pdf);
           const inspection = inspectPdf(bytes, format);
@@ -29364,7 +30261,7 @@ async function runBrowserQa(args) {
   reportData.timing.totalMs = Date.now() - startedMs;
   reportData.status = reportData.errors.length === 0 && reportData.checks.every((check2) => check2.status === "passed") ? "passed" : "failed";
   reportData.completedAt = new Date().toISOString();
-  const reportPath = join5(args.qaRoot, "browser-report.json");
+  const reportPath = join4(args.qaRoot, "browser-report.json");
   await writeJson(reportPath, reportData);
   return {
     report: await artifactRef(args.artifactRoot, reportPath),
@@ -29377,22 +30274,25 @@ async function runBrowserQa(args) {
 }
 async function runDeliveryQaOnce(artifactRoot, htmlRelativePath, queueWaitMs) {
   const { root: root5, htmlPath } = await resolveHtmlInput(artifactRoot, htmlRelativePath);
-  const qaRoot = join5(root5, "qa");
+  const qaRoot = join4(root5, "qa");
   await rm(qaRoot, { recursive: true, force: true });
   await mkdir2(qaRoot, { recursive: true });
   const html7 = await artifactRef(root5, htmlPath);
-  const [playwrightVersion, axeVersion, vnuVersion] = await Promise.all([
-    packageVersion("@playwright/test"),
-    packageVersion("@axe-core/playwright"),
-    packageVersion("vnu-jar")
+  const [playwrightDep, axeDep, vnuDep] = await Promise.all([
+    resolveQaDependency("@playwright/test"),
+    resolveQaDependency("@axe-core/playwright"),
+    resolveQaDependency("vnu-jar")
   ]);
+  const playwrightVersion = playwrightDep.version ?? "missing";
+  const axeVersion = axeDep.version ?? "missing";
+  const vnuVersion = vnuDep.version ?? "missing";
   const nu = await runNuQa({
     artifactRoot: root5,
     htmlPath,
     html: html7,
     qaRoot,
     javaBin: process.env.MEDIAOPS_QA_JAVA?.trim() || "java",
-    vnuVersion
+    vnuDep
   });
   const browser = await runBrowserQa({ artifactRoot: root5, htmlPath, html: html7, qaRoot, playwrightVersion, axeVersion, queueWaitMs });
   const htmlAfterQa = await artifactRef(root5, htmlPath);
@@ -29411,10 +30311,10 @@ async function runDeliveryQaOnce(artifactRoot, htmlRelativePath, queueWaitMs) {
     detail: htmlUnchanged ? `HTML remained ${html7.sha256} (${html7.byteSize} bytes) through all QA checks.` : `HTML changed during QA: before=${html7.sha256}/${html7.byteSize}, after=${htmlAfterQa.sha256}/${htmlAfterQa.byteSize}.`
   };
   const checks5 = [nu.check, ...browser.checks, integrityCheck];
-  const errors5 = [...nu.errors, ...browser.errors, ...htmlUnchanged ? [] : [integrityCheck.detail]];
+  const errors4 = [...nu.errors, ...browser.errors, ...htmlUnchanged ? [] : [integrityCheck.detail]];
   const status = nu.status === "passed" && browser.status === "passed" && htmlUnchanged ? "passed" : "failed";
   const evidence = [...browser.evidence];
-  const summaryPath = join5(qaRoot, "summary.json");
+  const summaryPath = join4(qaRoot, "summary.json");
   await writeJson(summaryPath, {
     schemaVersion: "mediaops-delivery-qa-summary@1",
     status,
@@ -29426,7 +30326,7 @@ async function runDeliveryQaOnce(artifactRoot, htmlRelativePath, queueWaitMs) {
     checks: checks5,
     reports: { nu: nu.report, browser: browser.report },
     evidence,
-    errors: errors5,
+    errors: errors4,
     timing: { queueWaitMs }
   });
   const summary = await artifactRef(root5, summaryPath);
@@ -29439,7 +30339,7 @@ async function runDeliveryQaOnce(artifactRoot, htmlRelativePath, queueWaitMs) {
     checks: checks5,
     reports: { nu: nu.report, browser: browser.report, summary },
     evidence,
-    errors: errors5
+    errors: errors4
   };
 }
 async function acquireQaSlot() {
@@ -29447,17 +30347,17 @@ async function acquireQaSlot() {
     activeQaRuns++;
     return;
   }
-  await new Promise((resolve4) => qaWaiters.push(resolve4));
+  await new Promise((resolve3) => qaWaiters.push(resolve3));
 }
 function releaseQaSlot() {
-  const next2 = qaWaiters.shift();
-  if (next2)
-    next2();
+  const next = qaWaiters.shift();
+  if (next)
+    next();
   else
     activeQaRuns--;
 }
 async function runDeliveryQa(artifactRoot, htmlRelativePath) {
-  const rootKey = resolve3(artifactRoot);
+  const rootKey = resolve2(artifactRoot);
   const previousForRoot = qaRootQueues.get(rootKey) ?? Promise.resolve();
   let releaseRoot = () => {
     return;
@@ -29481,13 +30381,19 @@ async function runDeliveryQa(artifactRoot, htmlRelativePath) {
       qaRootQueues.delete(rootKey);
   }
 }
-var BROWSER_LAUNCH_TIMEOUT_MS = 45000, PAGE_GOTO_TIMEOUT_MS = 30000, BROWSER_SEGMENT_TIMEOUT_MS = 120000, CROSS_PROCESS_LOCK_STALE_MS = 600000, CROSS_PROCESS_LOCK_WAIT_MS = 180000, CROSS_PROCESS_LOCK_PATH, sharedBrowser = null, sharedBrowserLaunch = null, sharedBrowserExecutable, browserHooksInstalled = false, REQUIRED_PLAYWRIGHT_VERSION = "1.61.1", REQUIRED_AXE_VERSION = "4.12.1", REQUIRED_VNU_VERSION = "26.7.15", REQUIRED_CHROMIUM_VERSION = "149.0.7827.55", VIEWPORTS, COLOR_SCHEMES, WHITE = "rgb(255, 255, 255)", require2, MAX_CONCURRENT_QA_RUNS = 1, activeQaRuns = 0, qaWaiters, qaRootQueues;
+var REQUIRED_PLAYWRIGHT_VERSION = "1.61.1", REQUIRED_AXE_VERSION = "4.12.1", REQUIRED_VNU_VERSION = "26.7.15", REQUIRED_CHROMIUM_VERSION = "149.0.7827.55", REQUIRED_JAVA_MAJOR = 17, QA_PACKAGE_VERSIONS, REQUIRED_CHROMIUM_VERSION_REGEX, BROWSER_LAUNCH_TIMEOUT_MS = 45000, PAGE_GOTO_TIMEOUT_MS = 30000, BROWSER_SEGMENT_TIMEOUT_MS = 120000, CROSS_PROCESS_LOCK_STALE_MS = 600000, CROSS_PROCESS_LOCK_WAIT_MS = 180000, CROSS_PROCESS_LOCK_PATH, sharedBrowser = null, sharedBrowserLaunch = null, sharedBrowserExecutable, browserHooksInstalled = false, VIEWPORTS, COLOR_SCHEMES, WHITE = "rgb(255, 255, 255)", MAX_CONCURRENT_QA_RUNS = 1, activeQaRuns = 0, qaWaiters, qaRootQueues;
 var init_delivery_qa = __esm(() => {
+  init_storage();
   init_artifacts();
-  CROSS_PROCESS_LOCK_PATH = join5(tmpdir2(), "mediaops-delivery-qa.cross-process.lock");
+  QA_PACKAGE_VERSIONS = Object.freeze({
+    "@playwright/test": REQUIRED_PLAYWRIGHT_VERSION,
+    "@axe-core/playwright": REQUIRED_AXE_VERSION,
+    "vnu-jar": REQUIRED_VNU_VERSION
+  });
+  REQUIRED_CHROMIUM_VERSION_REGEX = new RegExp(`(?:^|[^\\d.])${escapeRegExp(REQUIRED_CHROMIUM_VERSION)}(?:$|[^\\d.])`);
+  CROSS_PROCESS_LOCK_PATH = join4(tmpdir2(), "mediaops-delivery-qa.cross-process.lock");
   VIEWPORTS = [320, 375, 768, 1440];
   COLOR_SCHEMES = ["light", "dark"];
-  require2 = createRequire(import.meta.url);
   qaWaiters = [];
   qaRootQueues = new Map;
 });
@@ -38741,498 +39647,11 @@ function platformIds() {
 }
 
 // src/sources/index.ts
+init_storage();
+init_domain();
 import { createHash as createHash3 } from "crypto";
 import { readFileSync as readFileSync2, existsSync as existsSync2 } from "fs";
 import { join as join2 } from "path";
-
-// src/storage.ts
-import { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "crypto";
-import { existsSync, mkdirSync, readFileSync } from "fs";
-import { mkdir } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
-
-class StorageCorruptionError extends Error {
-  code = "STORAGE_CORRUPT";
-  constructor(message) {
-    super(message);
-    this.name = "StorageCorruptionError";
-  }
-}
-
-class StorageConflictError extends Error {
-  code = "STORAGE_CONFLICT";
-  constructor(message) {
-    super(message);
-    this.name = "StorageConflictError";
-  }
-}
-
-class StorageLeaseError extends Error {
-  code = "STORAGE_ENTITY_LEASED";
-  constructor(message) {
-    super(message);
-    this.name = "StorageLeaseError";
-  }
-}
-var FALLBACK_DIR = join(tmpdir(), "crabcode-media-ops-data");
-var SQLITE_FILE = "mediaops.sqlite";
-var BUSY_TIMEOUT_MS = 1e4;
-function resolveDataDir() {
-  const fromEnv = process.env.MEDIAOPS_DATA_DIR;
-  if (fromEnv && fromEnv.trim())
-    return { dir: fromEnv, usedFallback: false };
-  return { dir: FALLBACK_DIR, usedFallback: true };
-}
-function dataDir() {
-  return resolveDataDir().dir;
-}
-function storageWarnings() {
-  const warnings = [];
-  if (resolveDataDir().usedFallback)
-    warnings.push("MEDIAOPS_DATA_DIR is not set; using a temporary directory. Stored data is not durable across restarts.");
-  if (process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT === "I_ACCEPT_UNVERIFIED_HISTORY") {
-    warnings.push("Unverified legacy JSONL import is explicitly enabled; records are re-chained on import, but their pre-migration history cannot be authenticated.");
-  }
-  return warnings;
-}
-async function ensureDir(dir) {
-  if (!existsSync(dir))
-    await mkdir(dir, { recursive: true });
-}
-function databasePath() {
-  return join(dataDir(), SQLITE_FILE);
-}
-function codeUnitCompare(left, right) {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-function canonicalize(value) {
-  if (Array.isArray(value))
-    return value.map(canonicalize);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([left], [right]) => codeUnitCompare(left, right)).map(([key, item]) => [key, canonicalize(item)]));
-  }
-  return value;
-}
-function hashRecord(record3) {
-  return createHash("sha256").update(JSON.stringify(canonicalize(record3))).digest("hex");
-}
-function openDatabase() {
-  mkdirSync(dataDir(), { recursive: true });
-  const database = new Database(databasePath(), { create: true, strict: true });
-  database.exec(`
-    PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
-    PRAGMA foreign_keys = ON;
-    PRAGMA synchronous = FULL;
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS records (
-      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-      collection TEXT NOT NULL,
-      id TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      previous_record_hash TEXT,
-      record_hash TEXT,
-      entity_key TEXT,
-      entity_version INTEGER,
-      payload TEXT NOT NULL,
-      UNIQUE(collection, entity_key, entity_version)
-    );
-    CREATE INDEX IF NOT EXISTS records_collection_sequence
-      ON records(collection, sequence);
-    CREATE INDEX IF NOT EXISTS records_collection_id
-      ON records(collection, id);
-    CREATE INDEX IF NOT EXISTS records_collection_entity
-      ON records(collection, entity_key, entity_version);
-    CREATE TABLE IF NOT EXISTS collection_heads (
-      collection TEXT PRIMARY KEY,
-      record_hash TEXT NOT NULL,
-      record_count INTEGER NOT NULL CHECK(record_count > 0)
-    );
-    CREATE TABLE IF NOT EXISTS entity_heads (
-      collection TEXT NOT NULL,
-      entity_key TEXT NOT NULL,
-      entity_version INTEGER NOT NULL CHECK(entity_version > 0),
-      record_hash TEXT NOT NULL,
-      PRIMARY KEY(collection, entity_key)
-    );
-    CREATE TABLE IF NOT EXISTS entity_leases (
-      collection TEXT NOT NULL,
-      entity_key TEXT NOT NULL,
-      owner TEXT NOT NULL,
-      acquired_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      PRIMARY KEY(collection, entity_key)
-    );
-    CREATE TABLE IF NOT EXISTS storage_migrations (
-      migration_key TEXT PRIMARY KEY,
-      completed_at TEXT NOT NULL,
-      imported_records INTEGER NOT NULL
-    );
-  `);
-  const integrity = database.query("PRAGMA quick_check(1)").get();
-  if (!integrity || integrity.quick_check !== "ok") {
-    database.close();
-    throw new StorageCorruptionError(`SQLite quick_check failed: ${integrity?.quick_check ?? "no result"}`);
-  }
-  return database;
-}
-function legacyCollectionPath(collection) {
-  return join(dataDir(), `${collection}.jsonl`);
-}
-function legacyHeadPath(collection) {
-  return join(dataDir(), `${collection}.head.json`);
-}
-function parseStoredLine(collection, line, index) {
-  let parsed;
-  try {
-    parsed = JSON.parse(line);
-  } catch (error2) {
-    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is malformed JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is not a JSON object.`);
-  }
-  const record3 = parsed;
-  if (typeof record3.id !== "string" || typeof record3.createdAt !== "string") {
-    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is missing id or createdAt.`);
-  }
-  return record3;
-}
-function verifyRecordSequence(collection, records, expectedHead) {
-  let previousNewHash = null;
-  for (const [index, record3] of records.entries()) {
-    if (record3.recordHash !== undefined) {
-      if (!/^[a-f0-9]{64}$/.test(record3.recordHash)) {
-        throw new StorageCorruptionError(`${collection} record ${index + 1} has an invalid recordHash.`);
-      }
-      const { recordHash, ...payload } = record3;
-      const actual = hashRecord(payload);
-      if (actual !== recordHash) {
-        throw new StorageCorruptionError(`${collection} record ${index + 1} failed recordHash verification.`);
-      }
-      if ((record3.previousRecordHash ?? null) !== previousNewHash) {
-        throw new StorageCorruptionError(`${collection} record ${index + 1} breaks the record hash chain.`);
-      }
-      previousNewHash = recordHash;
-    } else if (previousNewHash !== null) {
-      throw new StorageCorruptionError(`${collection} record ${index + 1} is unhashed after hashed records began.`);
-    }
-  }
-  if (previousNewHash !== null) {
-    if (!expectedHead || expectedHead.record_hash !== previousNewHash || expectedHead.record_count !== records.length) {
-      throw new StorageCorruptionError(`${collection} head does not match the record tail/count.`);
-    }
-  } else if (expectedHead) {
-    throw new StorageCorruptionError(`${collection} has a head record but no hashed records.`);
-  }
-}
-function readLegacyRecords(collection) {
-  const path = legacyCollectionPath(collection);
-  const headPath = legacyHeadPath(collection);
-  if (!existsSync(path)) {
-    if (existsSync(headPath))
-      throw new StorageCorruptionError(`${collection} legacy head exists but its JSONL file is missing.`);
-    return { records: [], head: null, historyVerified: true };
-  }
-  const records = readFileSync(path, "utf8").split(`
-`).map((line, index) => ({ line, index })).filter(({ line }) => line.trim()).map(({ line, index }) => parseStoredLine(collection, line, index));
-  let head = null;
-  if (existsSync(headPath)) {
-    let parsed;
-    try {
-      parsed = JSON.parse(readFileSync(headPath, "utf8"));
-    } catch (error2) {
-      throw new StorageCorruptionError(`${collection} legacy head is malformed (${error2 instanceof Error ? error2.message : String(error2)}).`);
-    }
-    if (!parsed || typeof parsed !== "object" || parsed.collection !== collection || typeof parsed.recordHash !== "string" || !Number.isInteger(parsed.recordCount)) {
-      throw new StorageCorruptionError(`${collection} legacy head has an invalid shape.`);
-    }
-    head = { record_hash: parsed.recordHash, record_count: parsed.recordCount };
-  }
-  verifyRecordSequence(collection, records, head);
-  const historyVerified = records.every((record3) => typeof record3.recordHash === "string");
-  if (!historyVerified && process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT !== "I_ACCEPT_UNVERIFIED_HISTORY") {
-    throw new StorageCorruptionError(`${collection} legacy JSONL contains records without a verifiable hash chain. Refuse automatic import; inspect and back up the data, then set MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT=I_ACCEPT_UNVERIFIED_HISTORY only if accepting unauthenticated pre-migration history.`);
-  }
-  return { records, head, historyVerified };
-}
-function legacyEntity(collection, record3, versions2) {
-  const candidate = collection === "content" ? record3.contentId : collection === "approvals" ? record3.approvalId : collection === "originality-scans" ? record3.scanId : collection === "delivery-manifests" ? record3.deliveryId : null;
-  if (typeof candidate !== "string" || !candidate)
-    return null;
-  const explicit = collection === "content" && Number.isInteger(record3.revision) ? Number(record3.revision) : null;
-  const next = explicit ?? (versions2.get(candidate) ?? 0) + 1;
-  versions2.set(candidate, next);
-  return { entityKey: candidate, entityVersion: next };
-}
-function ensureLegacyImported(database, collection) {
-  const key = `legacy-jsonl-v1:${collection}`;
-  const done = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
-  if (done)
-    return;
-  const legacy = readLegacyRecords(collection);
-  const migrate = database.transaction(() => {
-    const recheck = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
-    if (recheck)
-      return;
-    const existing = database.query("SELECT COUNT(*) AS count FROM records WHERE collection = ?").get(collection)?.count ?? 0;
-    if (existing > 0 && legacy.records.length > 0) {
-      throw new StorageCorruptionError(`${collection} has both unmigrated JSONL and SQLite records.`);
-    }
-    if (existing === 0 && legacy.records.length > 0) {
-      const versions2 = new Map;
-      const insert = database.prepare(`
-        INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      let migratedHead = legacy.head;
-      let migratedPreviousHash = null;
-      for (const original of legacy.records) {
-        let record3 = original;
-        if (!legacy.historyVerified) {
-          const clean = { ...original };
-          delete clean.previousRecordHash;
-          delete clean.recordHash;
-          const base = { ...clean, previousRecordHash: migratedPreviousHash };
-          const recordHash = hashRecord(base);
-          record3 = { ...base, recordHash };
-          migratedPreviousHash = recordHash;
-        }
-        const entity = legacyEntity(collection, record3, versions2);
-        insert.run(collection, record3.id, record3.createdAt, record3.previousRecordHash ?? null, record3.recordHash ?? null, entity?.entityKey ?? null, entity?.entityVersion ?? null, JSON.stringify(record3));
-        if (entity && record3.recordHash) {
-          database.run(`
-            INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(collection, entity_key) DO UPDATE SET
-              entity_version = excluded.entity_version,
-              record_hash = excluded.record_hash
-          `, [collection, entity.entityKey, entity.entityVersion, record3.recordHash]);
-        }
-      }
-      if (!legacy.historyVerified && migratedPreviousHash) {
-        migratedHead = { record_hash: migratedPreviousHash, record_count: legacy.records.length };
-      }
-      if (migratedHead) {
-        database.run("INSERT INTO collection_heads(collection, record_hash, record_count) VALUES (?, ?, ?)", [collection, migratedHead.record_hash, migratedHead.record_count]);
-      }
-    }
-    database.run("INSERT INTO storage_migrations(migration_key, completed_at, imported_records) VALUES (?, ?, ?)", [key, new Date().toISOString(), legacy.records.length]);
-  });
-  migrate.immediate();
-}
-function readAllFromDatabase(database, collection) {
-  const rows = database.query(`
-    SELECT sequence, id, previous_record_hash, record_hash, entity_key, entity_version, payload
-    FROM records WHERE collection = ? ORDER BY sequence ASC
-  `).all(collection);
-  const records = rows.map((row, index) => {
-    let record3;
-    try {
-      record3 = JSON.parse(row.payload);
-    } catch (error2) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has malformed payload JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
-    }
-    if (!record3 || typeof record3 !== "object" || Array.isArray(record3) || record3.id !== row.id) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} payload/id mismatch.`);
-    }
-    if ((record3.previousRecordHash ?? null) !== row.previous_record_hash || (record3.recordHash ?? null) !== row.record_hash) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} hash columns do not match its payload.`);
-    }
-    if (row.entity_key === null !== (row.entity_version === null)) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has a partial entity binding.`);
-    }
-    if (row.entity_version !== null && (!Number.isInteger(row.entity_version) || row.entity_version < 1)) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has an invalid entity version.`);
-    }
-    if (typeof record3.createdAt !== "string") {
-      throw new StorageCorruptionError(`${collection} SQLite row ${index + 1} is missing createdAt.`);
-    }
-    return record3;
-  });
-  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
-  verifyRecordSequence(collection, records, head);
-  return records;
-}
-function closeSafely(database) {
-  try {
-    database.close();
-  } catch {}
-}
-function appendRecordInDatabase(database, collection, record3, guard) {
-  const all = readAllFromDatabase(database, collection);
-  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
-  if (guard) {
-    database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [new Date().toISOString()]);
-    if (guard.requireNoLease) {
-      const lease = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
-      if (lease)
-        throw new StorageLeaseError(`${collection}/${guard.entityKey} is leased by ${lease.owner} until ${lease.expires_at}.`);
-    }
-    const current = database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
-    const actualVersion = current?.entity_version ?? null;
-    if (actualVersion !== guard.expectedEntityVersion) {
-      throw new StorageConflictError(`${collection}/${guard.entityKey} expected entity version ${guard.expectedEntityVersion ?? "none"}, current is ${actualVersion ?? "none"}.`);
-    }
-  }
-  const previousRecordHash = head?.record_hash ?? null;
-  const clean = { ...record3 };
-  delete clean.recordHash;
-  delete clean.previousRecordHash;
-  const base = {
-    ...clean,
-    id: typeof clean.id === "string" ? clean.id : randomUUID(),
-    createdAt: typeof clean.createdAt === "string" ? clean.createdAt : new Date().toISOString(),
-    previousRecordHash
-  };
-  const recordHash = hashRecord(base);
-  const stored = { ...base, recordHash };
-  const entityVersion = guard ? guard.entityVersion ?? (guard.expectedEntityVersion ?? 0) + 1 : null;
-  if (guard && entityVersion !== (guard.expectedEntityVersion ?? 0) + 1) {
-    throw new StorageConflictError(`${collection}/${guard.entityKey} entity versions must advance exactly once.`);
-  }
-  database.run(`
-    INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `, [
-    collection,
-    stored.id,
-    stored.createdAt,
-    stored.previousRecordHash ?? null,
-    recordHash,
-    guard?.entityKey ?? null,
-    entityVersion,
-    JSON.stringify(stored)
-  ]);
-  database.run(`
-    INSERT INTO collection_heads(collection, record_hash, record_count)
-    VALUES (?, ?, ?)
-    ON CONFLICT(collection) DO UPDATE SET
-      record_hash = excluded.record_hash,
-      record_count = excluded.record_count
-  `, [collection, recordHash, all.length + 1]);
-  if (guard) {
-    database.run(`
-      INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(collection, entity_key) DO UPDATE SET
-        entity_version = excluded.entity_version,
-        record_hash = excluded.record_hash
-    `, [collection, guard.entityKey, entityVersion, recordHash]);
-  }
-  return stored;
-}
-async function appendRecordsAtomically(entries) {
-  if (!entries.length)
-    return [];
-  const database = openDatabase();
-  try {
-    for (const collection of [...new Set(entries.map((entry) => entry.collection))].sort())
-      ensureLegacyImported(database, collection);
-    let output = [];
-    const append = database.transaction(() => {
-      output = entries.map((entry) => appendRecordInDatabase(database, entry.collection, entry.record, entry.guard));
-    });
-    append.immediate();
-    return output;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function listRecords(collection, filter) {
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    const all = readAllFromDatabase(database, collection);
-    if (!filter)
-      return all;
-    const keys = Object.keys(filter);
-    return all.filter((record3) => keys.every((key) => record3[key] === filter[key]));
-  } finally {
-    closeSafely(database);
-  }
-}
-async function getRecord(collection, id) {
-  const all = await listRecords(collection);
-  return all.find((record3) => record3.id === id) ?? null;
-}
-async function getEntityVersion(collection, entityKey) {
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    readAllFromDatabase(database, collection);
-    return database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, entityKey)?.entity_version ?? null;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function acquireEntityLease(collection, entityKey, owner, ttlMs = 30000) {
-  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
-    throw new Error("lease ttl must be between 1 and 300 seconds");
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    let lease = null;
-    const acquire = database.transaction(() => {
-      const now = new Date;
-      const acquiredAt = now.toISOString();
-      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
-      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [acquiredAt]);
-      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, entityKey);
-      if (current)
-        return;
-      database.run("INSERT INTO entity_leases(collection, entity_key, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?)", [collection, entityKey, owner, acquiredAt, expiresAt]);
-      lease = { collection, entityKey, owner, acquiredAt, expiresAt };
-    });
-    acquire.immediate();
-    return lease;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function renewEntityLease(collection, entityKey, owner, ttlMs = 30000) {
-  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
-    throw new Error("lease ttl must be between 1 and 300 seconds");
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    let lease = null;
-    const renew = database.transaction(() => {
-      const now = new Date;
-      const nowIso = now.toISOString();
-      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [nowIso]);
-      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?").get(collection, entityKey, owner);
-      if (!current)
-        return;
-      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
-      database.run("UPDATE entity_leases SET expires_at = ? WHERE collection = ? AND entity_key = ? AND owner = ?", [expiresAt, collection, entityKey, owner]);
-      lease = { collection, entityKey, owner, acquiredAt: current.acquired_at, expiresAt };
-    });
-    renew.immediate();
-    return lease;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function releaseEntityLease(collection, entityKey, owner) {
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    let released = false;
-    const release = database.transaction(() => {
-      const result = database.run("DELETE FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?", [collection, entityKey, owner]);
-      released = result.changes === 1;
-    });
-    release.immediate();
-    return released;
-  } finally {
-    closeSafely(database);
-  }
-}
-
-// src/sources/index.ts
-init_domain();
 
 // src/outbound.ts
 import { lookup } from "dns/promises";
@@ -39747,6 +40166,13 @@ function cleanIdentifier(value, label) {
 function normalizeRoles(values) {
   return [...new Set(values.flatMap((value) => typeof value === "string" ? value.split(",") : []).map((value) => value.normalize("NFKC").trim().toLowerCase()).filter(Boolean))];
 }
+function allowedOAuthIssuers() {
+  const raw = process.env.MEDIAOPS_OAUTH_ALLOWED_ISSUERS?.trim();
+  if (!raw)
+    return null;
+  const issuers = raw.split(",").map((item) => item.normalize("NFKC").trim()).filter(Boolean);
+  return issuers.length > 0 ? new Set(issuers) : null;
+}
 function principalFromMcp(context) {
   const auth = context?.authInfo;
   if (!auth)
@@ -39757,9 +40183,16 @@ function principalFromMcp(context) {
   const extra = auth.extra ?? {};
   const principalId = cleanIdentifier(extra.sub ?? extra.subject, "authInfo.extra.sub");
   const issuer = cleanIdentifier(extra.iss ?? extra.issuer ?? "mcp-oauth", "authInfo issuer");
+  const allowedIssuers = allowedOAuthIssuers();
+  if (allowedIssuers && !allowedIssuers.has(issuer)) {
+    throw new IdentityError("AUTHENTICATION_REQUIRED", `MCP OAuth issuer "${issuer}" is not permitted by MEDIAOPS_OAUTH_ALLOWED_ISSUERS.`);
+  }
   const displayName = typeof extra.name === "string" && extra.name.trim() ? extra.name.normalize("NFKC").trim() : principalId;
   const extraRoles = Array.isArray(extra.roles) ? extra.roles : [];
   const roles = normalizeRoles([...auth.scopes ?? [], ...extraRoles]);
+  if (roles.includes("*") || roles.includes("mediaops:*")) {
+    throw new IdentityError("AUTHENTICATION_REQUIRED", "Wildcard roles are rejected for MCP OAuth principals; grant explicit mediaops roles instead.");
+  }
   return {
     principalId,
     actorKey: `${issuer}:${principalId}`.slice(0, 300),
@@ -39798,10 +40231,8 @@ function resolveTrustedPrincipal(context) {
 }
 function hasRole(principal, role) {
   const accepted = new Set([
-    "*",
     role,
-    `mediaops:${role}`,
-    "mediaops:*"
+    `mediaops:${role}`
   ]);
   return principal.roles.some((item) => accepted.has(item));
 }
@@ -39973,22 +40404,25 @@ async function handler(_args = {}, principal) {
 }
 
 // src/tools/doctor.ts
+init_storage();
 init_domain();
-import { existsSync as existsSync3 } from "fs";
-import { writeFile, unlink, readFile } from "fs/promises";
-import { join as join4 } from "path";
-import { fileURLToPath as fileURLToPath2 } from "url";
+init_delivery_qa();
+import { existsSync as existsSync4 } from "fs";
+import { writeFile as writeFile3, unlink as unlink2 } from "fs/promises";
+import { join as join5 } from "path";
+import { fileURLToPath as fileURLToPath3 } from "url";
 var name2 = "mediaops.doctor";
 var description2 = "Read-only diagnostics: runtime/distribution info, data directory writability, identity readiness, heavy delivery-QA dependency probes, per-stage callability with blocking stop codes, and per-platform credential readiness. Reports honestly; nothing is faked.";
 var inputSchema2 = {};
-async function probePackage(specifier) {
-  try {
-    const resolved = import.meta.resolve(`${specifier}/package.json`);
-    const parsed = JSON.parse(await readFile(fileURLToPath2(resolved), "utf8"));
-    return { installed: true, version: typeof parsed.version === "string" ? parsed.version : null };
-  } catch (error2) {
-    return { installed: false, version: null, detail: error2 instanceof Error ? error2.message.slice(0, 200) : String(error2) };
-  }
+function summarizePackageProbe(dep) {
+  return {
+    installed: dep.installed,
+    version: dep.version,
+    requiredVersion: dep.expectedVersion,
+    versionMatched: dep.versionMatched,
+    source: dep.source,
+    ...dep.detail ? { detail: dep.detail } : {}
+  };
 }
 async function handler2(_args = {}, principal) {
   const warnings = [];
@@ -39996,9 +40430,9 @@ async function handler2(_args = {}, principal) {
   let dataDirWritable = false;
   try {
     await ensureDir(dir);
-    const probe = join4(dir, ".mediaops-write-probe");
-    await writeFile(probe, "ok", "utf8");
-    await unlink(probe);
+    const probe = join5(dir, ".mediaops-write-probe");
+    await writeFile3(probe, "ok", "utf8");
+    await unlink2(probe);
     dataDirWritable = true;
   } catch (e) {
     warnings.push(`data dir not writable: ${e instanceof Error ? e.message : String(e)}`);
@@ -40006,24 +40440,45 @@ async function handler2(_args = {}, principal) {
   if (usedFallback) {
     warnings.push("MEDIAOPS_DATA_DIR not set; using a temporary fallback directory (non-durable).");
   }
-  const entryPath = fileURLToPath2(import.meta.url);
+  const entryPath = fileURLToPath3(import.meta.url);
   const runningFromDistribution = /[\\/]dist[\\/]server\.js$/.test(entryPath);
-  const distributionPresent = runningFromDistribution || existsSync3(join4(entryPath, "..", "..", "..", "dist", "server.js"));
-  const [playwright, axe, vnu] = await Promise.all([
-    probePackage("@playwright/test"),
-    probePackage("@axe-core/playwright"),
-    probePackage("vnu-jar")
+  const distributionPresent = runningFromDistribution || existsSync4(join5(entryPath, "..", "..", "..", "dist", "server.js"));
+  const [playwright, axe, vnu, java] = await Promise.all([
+    resolveQaDependency("@playwright/test"),
+    resolveQaDependency("@axe-core/playwright"),
+    resolveQaDependency("vnu-jar"),
+    probeJavaRuntime()
   ]);
-  const javaOnPath = Boolean(Bun.which("java"));
-  const fullQaReady = playwright.installed && axe.installed && vnu.installed && javaOnPath;
+  const chromium = await probeChromiumRuntime(playwright);
+  for (const rejection of new Set([...playwright.rejectedRoots, ...axe.rejectedRoots, ...vnu.rejectedRoots])) {
+    warnings.push(rejection);
+  }
+  const missingOrDrifted = [];
+  if (!playwright.installed || !playwright.versionMatched) {
+    missingOrDrifted.push(`@playwright/test@${playwright.expectedVersion}`);
+  }
+  if (!axe.installed || !axe.versionMatched) {
+    missingOrDrifted.push(`@axe-core/playwright@${axe.expectedVersion}`);
+  }
+  if (!vnu.installed || !vnu.versionMatched) {
+    missingOrDrifted.push(`vnu-jar@${vnu.expectedVersion}`);
+  }
+  if (!java.installed || !java.versionMatched) {
+    missingOrDrifted.push(`Java>=${java.requiredMajor}`);
+  }
+  if (!chromium.installed || !chromium.versionMatched) {
+    missingOrDrifted.push(`Chromium@${chromium.requiredVersion}`);
+  }
+  const fullQaReady = missingOrDrifted.length === 0;
   const qaReadiness = {
     staticMode: "always available (MEDIAOPS_QA_MODE=static): byte/security checks with static evidence",
-    fullMode: fullQaReady ? "ready: Nu + Playwright/Chromium + axe automated QA can run" : "DEPENDENCY_NOT_READY: install @playwright/test, @axe-core/playwright, vnu-jar and a Java runtime to run full delivery QA",
+    fullMode: fullQaReady ? "ready: Nu + Playwright/Chromium + axe automated QA can run" : `DEPENDENCY_NOT_READY: missing or version-mismatched heavy QA dependencies (${missingOrDrifted.join(", ")})`,
     dependencies: {
-      "@playwright/test": playwright,
-      "@axe-core/playwright": axe,
-      "vnu-jar": vnu,
-      java: { installed: javaOnPath, version: null, detail: javaOnPath ? undefined : "no `java` on PATH (required by the Nu HTML checker)" }
+      "@playwright/test": summarizePackageProbe(playwright),
+      "@axe-core/playwright": summarizePackageProbe(axe),
+      "vnu-jar": summarizePackageProbe(vnu),
+      java,
+      chromium
     }
   };
   const identity = describePrincipal(principal ?? null);
@@ -40375,11 +40830,12 @@ async function clusterHandler(args) {
 
 // src/tools/content.ts
 init_zod();
-import { createHash as createHash6, randomUUID as randomUUID7 } from "crypto";
-import { lstat, readFile as readFile2, realpath } from "fs/promises";
-import { isAbsolute, relative, resolve } from "path";
+import { createHash as createHash7, randomUUID as randomUUID7 } from "crypto";
+import { lstat as lstat2, readFile as readFile3, realpath as realpath2 } from "fs/promises";
+import { isAbsolute as isAbsolute2, relative as relative3, resolve as resolve3 } from "path";
 init_domain();
 init_article_doc();
+init_storage();
 
 // src/tools/editorial-review.ts
 init_zod();
@@ -40387,7 +40843,7 @@ import { randomUUID as randomUUID6 } from "crypto";
 init_domain();
 
 // src/factual-integrity.ts
-import { createHash as createHash4 } from "crypto";
+import { createHash as createHash5 } from "crypto";
 var PREDICATES = [
   ["increase", /\u589E\u957F|\u4E0A\u6DA8|\u4E0A\u5347|\u589E\u52A0|\u63D0\u5347|\u6269\u5927|\u6500\u5347|\u7FFB\u756A|\u540C\u6BD4\u589E|\u73AF\u6BD4\u589E|\bincreas(?:e|ed|ing)\b|\bgrow(?:s|th|n|ing)?\b|\brose\b/i],
   ["decrease", /\u4E0B\u964D|\u4E0B\u8DCC|\u51CF\u5C11|\u964D\u4F4E|\u6536\u7F29|\u4E0B\u6ED1|\u540C\u6BD4\u964D|\u73AF\u6BD4\u964D|\bdecreas(?:e|ed|ing)\b|\bdeclin(?:e|ed|ing)\b|\bfell\b/i],
@@ -40499,7 +40955,7 @@ function extractVerifiableStatements(input) {
   for (const [location, value] of locations) {
     for (const [ordinal, text8] of sentenceParts(value).entries()) {
       const signals = statementSignals(text8);
-      const statementId = createHash4("sha256").update(JSON.stringify({ location, ordinal, text: normalizeText(text8) })).digest("hex");
+      const statementId = createHash5("sha256").update(JSON.stringify({ location, ordinal, text: normalizeText(text8) })).digest("hex");
       output.push({ statementId, location, ordinal, text: text8, signals });
     }
   }
@@ -40539,17 +40995,20 @@ function factualCompatibility(subject, evidence) {
 }
 
 // src/tools/editorial-review.ts
+init_storage();
 init_article_doc();
 
 // src/tools/originality.ts
 init_zod();
 import { randomUUID as randomUUID3 } from "crypto";
 init_domain();
+init_storage();
 
 // src/tools/references.ts
 init_zod();
 import { randomUUID as randomUUID2 } from "crypto";
 init_domain();
+init_storage();
 var registerSchema = exports_external.object({
   role: ReferenceRoleSchema,
   rightsStatus: exports_external.enum(["owned", "licensed", "public_domain", "unknown"]),
@@ -41097,9 +41556,10 @@ function originalityScanPasses(scan) {
 init_zod();
 import { randomUUID as randomUUID5 } from "crypto";
 init_domain();
+init_storage();
 
 // src/tools/research-capture.ts
-import { createHash as createHash5, randomUUID as randomUUID4 } from "crypto";
+import { createHash as createHash6, randomUUID as randomUUID4 } from "crypto";
 
 // node_modules/unist-util-find-after/lib/index.js
 init_unist_util_is();
@@ -41343,16 +41803,16 @@ function collectText(node2, info) {
     start = end + 1;
   }
   let index2 = -1;
-  let join5;
+  let join6;
   while (++index2 < lines.length) {
     if (lines[index2].charCodeAt(lines[index2].length - 1) === 8203 || index2 < lines.length - 1 && lines[index2 + 1].charCodeAt(0) === 8203) {
       result.push(lines[index2]);
-      join5 = undefined;
+      join6 = undefined;
     } else if (lines[index2]) {
-      if (typeof join5 === "number")
-        result.push(join5);
+      if (typeof join6 === "number")
+        result.push(join6);
       result.push(lines[index2]);
-      join5 = 0;
+      join6 = 0;
     } else if (index2 === 0 || index2 === lines.length - 1) {
       result.push(0);
     }
@@ -49729,6 +50189,7 @@ function rehypeParse(options) {
 init_unified();
 init_zod();
 init_domain();
+init_storage();
 var MAX_CAPTURE_BYTES = 2000000;
 var MAX_REDIRECTS = 5;
 var FETCH_TIMEOUT_MS2 = 12000;
@@ -49761,11 +50222,11 @@ function pruneExplicitlyHidden(node2) {
   for (const child of node2.children)
     pruneExplicitlyHidden(child);
 }
-function visibleSnapshot(bytes, contentType) {
+function visibleSnapshot(bytes, contentType2) {
   const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  if (contentType === "text/plain")
+  if (contentType2 === "text/plain")
     return normalizeSnapshot(decoded);
-  if (contentType === "application/json") {
+  if (contentType2 === "application/json") {
     let value;
     try {
       value = JSON.parse(decoded);
@@ -49774,12 +50235,12 @@ function visibleSnapshot(bytes, contentType) {
     }
     return normalizeSnapshot(JSON.stringify(value, null, 2));
   }
-  if (contentType === "text/html" || contentType === "application/xhtml+xml") {
+  if (contentType2 === "text/html" || contentType2 === "application/xhtml+xml") {
     const tree = htmlParser.parse(decoded);
     pruneExplicitlyHidden(tree);
     return normalizeSnapshot(toText(tree));
   }
-  throw new Error(`unsupported content type ${contentType || "(missing)"}`);
+  throw new Error(`unsupported content type ${contentType2 || "(missing)"}`);
 }
 async function fetchCapture(requestedUrl) {
   return fetchPinned({
@@ -49820,7 +50281,7 @@ async function handler4(args) {
     contentType: fetched.contentType,
     snapshotText,
     snapshotHash: stableHash(snapshotText),
-    contentHash: createHash5("sha256").update(fetched.bytes).digest("hex"),
+    contentHash: createHash6("sha256").update(fetched.bytes).digest("hex"),
     byteSize: fetched.bytes.byteLength,
     connectedAddress: fetched.connectedAddress,
     resolvedAddresses: fetched.resolvedAddresses,
@@ -50591,8 +51052,8 @@ var contentSaveQueue = Promise.resolve();
 async function withContentSaveLock(work) {
   const previous3 = contentSaveQueue;
   let release;
-  contentSaveQueue = new Promise((resolve2) => {
-    release = resolve2;
+  contentSaveQueue = new Promise((resolve4) => {
+    release = resolve4;
   });
   await previous3;
   try {
@@ -50639,8 +51100,8 @@ async function getContentRevision(revisionId) {
   return record3 ? parseStoredContent(record3) : null;
 }
 function insideRoot(candidate, root5) {
-  const rel = relative(root5, candidate);
-  return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+  const rel = relative3(root5, candidate);
+  return rel === "" || !rel.startsWith("..") && !isAbsolute2(rel);
 }
 function sniffMediaType(bytes) {
   if (bytes.length >= 8 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71 && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10)
@@ -50655,23 +51116,23 @@ function sniffMediaType(bytes) {
   return null;
 }
 async function freezeAssetMetadata(input) {
-  const configuredRoot = resolve(process.env.MEDIAOPS_ASSET_ROOT?.trim() || dataDir());
+  const configuredRoot = resolve3(process.env.MEDIAOPS_ASSET_ROOT?.trim() || dataDir());
   let root5;
   let candidate;
   try {
-    root5 = await realpath(configuredRoot);
-    const requested = isAbsolute(input.path) ? input.path : resolve(root5, input.path);
-    const stat = await lstat(requested);
-    if (stat.isSymbolicLink() || !stat.isFile())
+    root5 = await realpath2(configuredRoot);
+    const requested = isAbsolute2(input.path) ? input.path : resolve3(root5, input.path);
+    const stat2 = await lstat2(requested);
+    if (stat2.isSymbolicLink() || !stat2.isFile())
       throw new Error("asset must be a regular non-symbolic-link file");
-    candidate = await realpath(requested);
+    candidate = await realpath2(requested);
   } catch (error2) {
     throw new ArticleDocError("ASSET_INVALID", `${input.path}: ${error2 instanceof Error ? error2.message : String(error2)}`);
   }
   if (!insideRoot(candidate, root5)) {
     throw new ArticleDocError("ASSET_OUTSIDE_ALLOWED_ROOT", `${input.path} resolves outside MEDIAOPS_ASSET_ROOT (${root5}).`);
   }
-  const bytes = await readFile2(candidate);
+  const bytes = await readFile3(candidate);
   if (bytes.length === 0 || bytes.length > MAX_ASSET_BYTES) {
     throw new ArticleDocError("ASSET_INVALID", `${input.path} must contain 1 to ${MAX_ASSET_BYTES} bytes.`);
   }
@@ -50682,7 +51143,7 @@ async function freezeAssetMetadata(input) {
     ...input,
     path: candidate,
     assetId: randomUUID7(),
-    sha256: createHash6("sha256").update(bytes).digest("hex"),
+    sha256: createHash7("sha256").update(bytes).digest("hex"),
     byteSize: bytes.length,
     mediaType,
     registeredAt: new Date().toISOString()
@@ -50934,10 +51395,11 @@ async function listHandler(args) {
 // src/tools/delivery.ts
 init_zod();
 import { createHash as createHash8, randomUUID as randomUUID8 } from "crypto";
-import { copyFile, lstat as lstat2, mkdir as mkdir4, readFile as readFile5, realpath as realpath3, rename, rm as rm2, writeFile as writeFile5 } from "fs/promises";
+import { copyFile, lstat as lstat3, mkdir as mkdir4, readFile as readFile4, realpath as realpath3, rename, rm as rm2, writeFile as writeFile5 } from "fs/promises";
 import { basename, isAbsolute as isAbsolute3, join as join7, relative as relative4, resolve as resolve5 } from "path";
 init_domain();
 init_renderer();
+init_storage();
 function resolveMediaOpsQaMode(env2 = process.env) {
   const raw2 = env2.MEDIAOPS_QA_MODE?.trim().toLowerCase();
   if (!raw2 || raw2 === "full")
@@ -51071,7 +51533,7 @@ function insideRoot2(candidate, root5) {
 }
 async function pluginLockHash() {
   const root5 = resolve5(process.env.CRABCODE_PLUGIN_ROOT?.trim() || process.cwd());
-  const bytes = await readFile5(join7(root5, "bun.lock"));
+  const bytes = await readFile4(join7(root5, "bun.lock"));
   return sha256(bytes);
 }
 function artifact(args) {
@@ -51093,10 +51555,10 @@ async function verifiedAssetBytes(content3) {
   for (const [index2, asset] of content3.assets.entries()) {
     if (asset.rightsStatus === "pending")
       throw new Error(`ASSET_RIGHTS_PENDING:${asset.assetId}`);
-    const stat2 = await lstat2(asset.path);
+    const stat2 = await lstat3(asset.path);
     if (!stat2.isFile() || stat2.isSymbolicLink())
       throw new Error(`ASSET_INVALID:${asset.assetId}`);
-    const bytes = await readFile5(asset.path);
+    const bytes = await readFile4(asset.path);
     if (bytes.byteLength !== asset.byteSize || sha256(bytes) !== asset.sha256)
       throw new Error(`ASSET_HASH_MISMATCH:${asset.assetId}`);
     out.push({ asset, bytes, relativePath: `assets/${safeAssetName(index2, asset.path)}` });
@@ -51250,10 +51712,10 @@ async function readArtifact(root5, relativePath) {
   if (isAbsolute3(relativePath) || relativePath.split("/").some((part) => part === ".." || part === "."))
     throw new Error(`DELIVERY_PATH_INVALID:${relativePath}`);
   const path2 = join7(root5, relativePath);
-  const stat2 = await lstat2(path2);
+  const stat2 = await lstat3(path2);
   if (!stat2.isFile() || stat2.isSymbolicLink())
     throw new Error(`DELIVERY_PATH_INVALID:${relativePath}`);
-  return readFile5(path2);
+  return readFile4(path2);
 }
 async function verifyDeliveryBytes(manifest) {
   const currentDependencyLockHash = await pluginLockHash();
@@ -51302,7 +51764,7 @@ async function verifyDeliveryBytes(manifest) {
         throw new Error(`DELIVERY_QA_ARTIFACT_HASH_MISMATCH:${evidence.relativePath}`);
     }
   }
-  const storedManifest = DeliveryManifestSchema.parse(JSON.parse(await readFile5(join7(root5, "delivery-manifest.json"), "utf8")));
+  const storedManifest = DeliveryManifestSchema.parse(JSON.parse(await readFile4(join7(root5, "delivery-manifest.json"), "utf8")));
   if (storedManifest.renderManifestHash !== manifest.renderManifestHash || stableHash(storedManifest) !== stableHash(manifest)) {
     throw new Error(`DELIVERY_MANIFEST_FILE_MISMATCH:${manifest.deliveryId}`);
   }
@@ -51478,18 +51940,20 @@ async function verifyHandler(args) {
 // src/tools/draft-export.ts
 init_zod();
 import { createHash as createHash9, randomUUID as randomUUID10 } from "crypto";
-import { copyFile as copyFile2, lstat as lstat3, mkdir as mkdir5, readFile as readFile7, rename as rename3, rm as rm3, writeFile as writeFile7 } from "fs/promises";
+import { copyFile as copyFile2, lstat as lstat4, mkdir as mkdir5, readFile as readFile6, rename as rename3, rm as rm3, writeFile as writeFile7 } from "fs/promises";
 import { basename as basename2, join as join9 } from "path";
 init_domain();
 init_renderer();
+init_storage();
 
 // src/tools/profiles.ts
 init_zod();
 init_domain();
 import { randomUUID as randomUUID9 } from "crypto";
-import { existsSync as existsSync4 } from "fs";
-import { readFile as readFile6, readdir, rename as rename2, writeFile as writeFile6 } from "fs/promises";
+import { existsSync as existsSync5 } from "fs";
+import { readFile as readFile5, readdir, rename as rename2, writeFile as writeFile6 } from "fs/promises";
 import { join as join8 } from "path";
+init_storage();
 var ProfileVersionSchema = exports_external.string().regex(/^v-[0-9]{10,17}-[a-f0-9]{8}$/, "profile version must be a generated immutable version id");
 var ProfileReferenceSchema = exports_external.object({
   referenceId: exports_external.string().uuid(),
@@ -51558,10 +52022,10 @@ function profileStorageWarnings() {
   return [...storageWarnings(), ...warning ? [warning] : []];
 }
 async function readProfile(path2, expectedBrandId) {
-  if (!existsSync4(path2))
+  if (!existsSync5(path2))
     return null;
   try {
-    const parsed = StoredProfileSchema.safeParse(JSON.parse(await readFile6(path2, "utf8")));
+    const parsed = StoredProfileSchema.safeParse(JSON.parse(await readFile5(path2, "utf8")));
     return parsed.success && parsed.data.brand_id === expectedBrandId ? parsed.data : null;
   } catch {
     return null;
@@ -51739,7 +52203,7 @@ async function listHandler2() {
   const currentByBrand = new Map;
   for (const profile of await databaseProfiles())
     currentByBrand.set(profile.brand_id, profile);
-  if (existsSync4(profilesDir())) {
+  if (existsSync5(profilesDir())) {
     const entries = await readdir(profilesDir(), { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory() || currentByBrand.has(entry.name))
@@ -51758,7 +52222,7 @@ var historyInputSchema = { brandId: BrandIdSchema };
 async function historyHandler(args) {
   const byVersion = new Map((await databaseProfiles(args.brandId)).map((profile) => [profile.profile_version, profile]));
   const dir = versionsDir(args.brandId);
-  if (existsSync4(dir)) {
+  if (existsSync5(dir)) {
     const files = (await readdir(dir)).filter((file) => file.endsWith(".json"));
     for (const file of files) {
       const profile = await readProfile(join8(dir, file), args.brandId);
@@ -52009,13 +52473,13 @@ async function draftAssetBytes(content3) {
       rightsPending.push(asset.assetId);
     let stat2;
     try {
-      stat2 = await lstat3(asset.path);
+      stat2 = await lstat4(asset.path);
     } catch (error2) {
       throw new Error(`ASSET_INVALID:${asset.assetId}: ${error2 instanceof Error ? error2.message : String(error2)}`);
     }
     if (!stat2.isFile() || stat2.isSymbolicLink())
       throw new Error(`ASSET_INVALID:${asset.assetId}`);
-    const bytes = await readFile7(asset.path);
+    const bytes = await readFile6(asset.path);
     if (bytes.byteLength !== asset.byteSize || sha2562(bytes) !== asset.sha256)
       throw new Error(`ASSET_HASH_MISMATCH:${asset.assetId}`);
     frozen.push({ asset, bytes, relativePath: `assets/${safeAssetName2(index2, asset.path)}` });
@@ -52211,6 +52675,7 @@ async function exportDraftHandler(args) {
 init_zod();
 import { join as join10 } from "path";
 init_article_doc();
+init_storage();
 var name8 = "mediaops.preview.create";
 var description8 = "Return the exact verified HTML-primary delivery candidate for preview. It never rerenders or creates an approval-divergent preview.";
 var inputSchema8 = {
@@ -52258,6 +52723,7 @@ async function handler8(args) {
 init_zod();
 import { randomUUID as randomUUID11 } from "crypto";
 init_domain();
+init_storage();
 var approvalSchema = exports_external.object({
   schemaVersion: exports_external.literal(3),
   transitionVersion: exports_external.number().int().positive(),
@@ -52607,10 +53073,11 @@ async function listHandler3(args = {}) {
 // src/tools/package.ts
 init_zod();
 import { createHash as createHash10, randomUUID as randomUUID12 } from "crypto";
-import { existsSync as existsSync5 } from "fs";
-import { copyFile as copyFile3, lstat as lstat4, mkdir as mkdir6, open, readFile as readFile8, readdir as readdir2, rename as rename4, rm as rm4, writeFile as writeFile8 } from "fs/promises";
+import { existsSync as existsSync6 } from "fs";
+import { copyFile as copyFile3, lstat as lstat5, mkdir as mkdir6, open, readFile as readFile7, readdir as readdir2, rename as rename4, rm as rm4, writeFile as writeFile8 } from "fs/promises";
 import { dirname as dirname2, join as join11 } from "path";
 init_domain();
+init_storage();
 var name9 = "mediaops.publish.package";
 var description9 = "Recoverably copy an approved, verified and frozen delivery into a manual publish package. A DO-NOT-PUBLISH marker remains until approval, package state, history and audit commit atomically.";
 var inputSchema9 = {
@@ -52728,7 +53195,7 @@ function safeRelativePath(value) {
 }
 async function walkTree(root5, relativeRoot = "") {
   const absolute = relativeRoot ? join11(root5, relativeRoot) : root5;
-  const rootStat = await lstat4(absolute);
+  const rootStat = await lstat5(absolute);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory())
     throw new Error(`package path ${absolute} is not a regular directory`);
   const files = [];
@@ -52736,7 +53203,7 @@ async function walkTree(root5, relativeRoot = "") {
   for (const entry of await readdir2(absolute, { withFileTypes: true })) {
     const relative5 = relativeRoot ? `${relativeRoot}/${entry.name}` : entry.name;
     const path2 = join11(root5, relative5);
-    const stat2 = await lstat4(path2);
+    const stat2 = await lstat5(path2);
     if (stat2.isSymbolicLink())
       throw new Error(`package contains symbolic link ${relative5}`);
     if (stat2.isDirectory()) {
@@ -52842,7 +53309,7 @@ function buildPackageDocuments(args) {
   return { files, packageManifest, approvalSnapshot, checklist: copyChecklist(args.platform.displayName) };
 }
 async function verifyPackageRoot(root5, delivery, operation, allowPendingMarker) {
-  const packageManifest = PackageManifestSchema.parse(JSON.parse(await readFile8(join11(root5, "package-manifest.json"), "utf8")));
+  const packageManifest = PackageManifestSchema.parse(JSON.parse(await readFile7(join11(root5, "package-manifest.json"), "utf8")));
   if (stableHash(packageManifest) !== operation.packageManifestHash)
     throw new Error("package manifest does not match the prepared operation binding");
   if (!Array.isArray(packageManifest.files) || packageManifest.files.some((file) => typeof file !== "string" || !safeRelativePath(file))) {
@@ -52852,27 +53319,27 @@ async function verifyPackageRoot(root5, delivery, operation, allowPendingMarker)
   const tree = await walkTree(root5);
   if (stableHash(tree.files) !== stableHash(expectedFiles))
     throw new Error("package filesystem inventory differs from the bound manifest");
-  const approvalSnapshot = JSON.parse(await readFile8(join11(root5, "approval.json"), "utf8"));
+  const approvalSnapshot = JSON.parse(await readFile7(join11(root5, "approval.json"), "utf8"));
   if (stableHash(approvalSnapshot) !== operation.approvalSnapshotHash)
     throw new Error("package approval snapshot differs from the prepared operation binding");
-  const checklist = await readFile8(join11(root5, "copy-checklist.md"), "utf8");
+  const checklist = await readFile7(join11(root5, "copy-checklist.md"), "utf8");
   if (stableHash(checklist) !== operation.copyChecklistHash)
     throw new Error("package copy checklist differs from the prepared operation binding");
-  const copiedDeliveryManifest = DeliveryManifestSchema.parse(JSON.parse(await readFile8(join11(root5, "delivery-manifest.json"), "utf8")));
+  const copiedDeliveryManifest = DeliveryManifestSchema.parse(JSON.parse(await readFile7(join11(root5, "delivery-manifest.json"), "utf8")));
   if (stableHash(copiedDeliveryManifest) !== stableHash(delivery))
     throw new Error("copied delivery manifest failed canonical hash verification");
   for (const item of [delivery.primaryArtifact, delivery.backupArtifact, ...delivery.channelArtifacts]) {
-    const bytes = await readFile8(join11(root5, item.relativePath));
+    const bytes = await readFile7(join11(root5, item.relativePath));
     if (bytes.byteLength !== item.byteSize || sha2563(bytes) !== item.artifactHash)
       throw new Error(`copied artifact ${item.artifactId} failed hash verification`);
   }
   for (const asset of delivery.assets) {
-    const bytes = await readFile8(join11(root5, asset.relativePath));
+    const bytes = await readFile7(join11(root5, asset.relativePath));
     if (bytes.byteLength !== asset.byteSize || sha2563(bytes) !== asset.sha256)
       throw new Error(`copied asset ${asset.assetId} failed hash verification`);
   }
   for (const qaArtifact of delivery.qaEvidence?.artifacts ?? []) {
-    const bytes = await readFile8(join11(root5, qaArtifact.relativePath));
+    const bytes = await readFile7(join11(root5, qaArtifact.relativePath));
     if (bytes.byteLength !== qaArtifact.byteSize || sha2563(bytes) !== qaArtifact.sha256)
       throw new Error(`copied QA artifact ${qaArtifact.relativePath} failed hash verification`);
   }
@@ -52880,7 +53347,7 @@ async function verifyPackageRoot(root5, delivery, operation, allowPendingMarker)
 }
 async function finalizeCommittedPackage(root5, delivery, operation) {
   const markerPath = join11(root5, PENDING_MARKER);
-  if (existsSync5(markerPath)) {
+  if (existsSync6(markerPath)) {
     await verifyPackageRoot(root5, delivery, operation, true);
     await rm4(markerPath);
     await syncPath(root5);
@@ -53000,7 +53467,7 @@ async function handler9(args, principal) {
       return err("PACKAGE_STATE_CORRUPT", "Committed package delivery metadata is missing.");
     try {
       await finalizeCommittedPackage(existingOperation.finalRoot, delivery, existingOperation);
-      const manifest = PackageManifestSchema.parse(JSON.parse(await readFile8(join11(existingOperation.finalRoot, "package-manifest.json"), "utf8")));
+      const manifest = PackageManifestSchema.parse(JSON.parse(await readFile7(join11(existingOperation.finalRoot, "package-manifest.json"), "utf8")));
       return packageResponse(existingOperation, delivery, approval.transitionVersion, manifest.files, "idempotent");
     } catch (error2) {
       return err("PACKAGE_INTEGRITY_FAILED", error2 instanceof Error ? error2.message : String(error2));
@@ -53171,7 +53638,7 @@ async function handler9(args, principal) {
     }
     await ensureDir(dirname2(operation.finalRoot));
     let finalVerified = false;
-    if (existsSync5(operation.finalRoot)) {
+    if (existsSync6(operation.finalRoot)) {
       try {
         await verifyPackageRoot(operation.finalRoot, delivery, operation, true);
         finalVerified = true;
@@ -53327,6 +53794,7 @@ async function handler9(args, principal) {
 
 // src/tools/history.ts
 init_zod();
+init_storage();
 var name10 = "mediaops.publish.history";
 var description10 = "List publish-package history records, optionally filtered by platform.";
 var inputSchema10 = {
@@ -53346,6 +53814,7 @@ init_domain();
 import { randomUUID as randomUUID13 } from "crypto";
 import { writeFile as writeFile9 } from "fs/promises";
 import { join as join12 } from "path";
+init_storage();
 var CREATOR_TYPES = [
   "opinion-commentary",
   "knowledge-explainer",
@@ -53914,9 +54383,15 @@ async function handler11(args) {
 
 // src/server.ts
 init_domain();
+init_storage();
 var server = new McpServer({ name: "mediaops", version: VERSION });
-function register(name12, description12, inputSchema12, handler12) {
-  server.registerTool(name12, { description: description12, inputSchema: inputSchema12 }, async (args, extra) => {
+var READ_LOCAL = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+var READ_NETWORK = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
+var WRITE_LOCAL = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+var WRITE_LOCAL_IDEMPOTENT = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+var WRITE_NETWORK = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+function register(name12, description12, inputSchema12, handler12, annotations) {
+  server.registerTool(name12, { description: description12, inputSchema: inputSchema12, annotations }, async (args, extra) => {
     try {
       const authorized = authorizeToolCall(name12, args ?? {}, extra);
       const env2 = await handler12(authorized.args, authorized.principal ?? undefined);
@@ -53928,45 +54403,45 @@ function register(name12, description12, inputSchema12, handler12) {
     }
   });
 }
-register(name, description, inputSchema, handler);
-register(name2, description2, inputSchema2, handler2);
-register(name3, description3, inputSchema3, handler3);
-register(searchName, searchDescription, searchInputSchema, searchHandler);
-register(clusterName, clusterDescription, clusterInputSchema, clusterHandler);
-register(saveName, saveDescription, saveInputSchema, saveHandler);
-register(getName3, getDescription3, getInputSchema3, getHandler3);
-register(listName, listDescription, listInputSchema, listHandler);
-register(registerName, registerDescription, registerInputSchema, registerHandler);
-register(getName, getDescription, getInputSchema, getHandler);
-register(name4, description4, inputSchema4, handler4);
-register(name5, description5, inputSchema5, handler5);
-register(getName2, getDescription2, getInputSchema2, getHandler2);
-register(scanName, scanDescription, scanInputSchema, scanHandler);
-register(reviewName, reviewDescription, reviewInputSchema, reviewHandler);
-register(name6, description6, inputSchema6, handler6);
-register(renderName, renderDescription, renderInputSchema, renderHandler);
-register(verifyName, verifyDescription, verifyInputSchema, verifyHandler);
-register(exportDraftName, exportDraftDescription, exportDraftInputSchema, exportDraftHandler);
-register(saveName2, saveDescription2, saveInputSchema2, saveHandler2);
-register(getName4, getDescription4, getInputSchema4, getHandler4);
-register(listName2, listDescription2, listInputSchema2, listHandler2);
-register(historyName, historyDescription, historyInputSchema, historyHandler);
-register(rollbackName, rollbackDescription, rollbackInputSchema, rollbackHandler);
-register(templateName, templateDescription, templateInputSchema, templateHandler);
-register(saveDraftName, saveDraftDescription, saveDraftInputSchema, saveDraftHandler);
-register(submitName, submitDescription, submitInputSchema, submitHandler);
-register(getFormName, getFormDescription, getFormInputSchema, getFormHandler);
-register(proposeName, proposeDescription, proposeInputSchema, proposeHandler);
-register(confirmName, confirmDescription, confirmInputSchema, confirmHandler);
-register(name8, description8, inputSchema8, handler8);
-register(name7, description7, inputSchema7, handler7);
-register(requestName, requestDescription, requestInputSchema, requestHandler);
-register(decideName, decideDescription, decideInputSchema, decideHandler);
-register(getName5, getDescription5, getInputSchema5, getHandler5);
-register(listName3, listDescription3, listInputSchema3, listHandler3);
-register(name9, description9, inputSchema9, handler9);
-register(name10, description10, inputSchema10, handler10);
-register(name11, description11, inputSchema11, handler11);
+register(name, description, inputSchema, handler, READ_LOCAL);
+register(name2, description2, inputSchema2, handler2, READ_LOCAL);
+register(name3, description3, inputSchema3, handler3, READ_LOCAL);
+register(searchName, searchDescription, searchInputSchema, searchHandler, READ_NETWORK);
+register(clusterName, clusterDescription, clusterInputSchema, clusterHandler, READ_LOCAL);
+register(saveName, saveDescription, saveInputSchema, saveHandler, WRITE_LOCAL);
+register(getName3, getDescription3, getInputSchema3, getHandler3, READ_LOCAL);
+register(listName, listDescription, listInputSchema, listHandler, READ_LOCAL);
+register(registerName, registerDescription, registerInputSchema, registerHandler, WRITE_LOCAL);
+register(getName, getDescription, getInputSchema, getHandler, READ_LOCAL);
+register(name4, description4, inputSchema4, handler4, WRITE_NETWORK);
+register(name5, description5, inputSchema5, handler5, WRITE_LOCAL);
+register(getName2, getDescription2, getInputSchema2, getHandler2, READ_LOCAL);
+register(scanName, scanDescription, scanInputSchema, scanHandler, WRITE_LOCAL);
+register(reviewName, reviewDescription, reviewInputSchema, reviewHandler, WRITE_LOCAL);
+register(name6, description6, inputSchema6, handler6, WRITE_LOCAL);
+register(renderName, renderDescription, renderInputSchema, renderHandler, WRITE_LOCAL);
+register(verifyName, verifyDescription, verifyInputSchema, verifyHandler, WRITE_LOCAL);
+register(exportDraftName, exportDraftDescription, exportDraftInputSchema, exportDraftHandler, WRITE_LOCAL);
+register(saveName2, saveDescription2, saveInputSchema2, saveHandler2, WRITE_LOCAL);
+register(getName4, getDescription4, getInputSchema4, getHandler4, READ_LOCAL);
+register(listName2, listDescription2, listInputSchema2, listHandler2, READ_LOCAL);
+register(historyName, historyDescription, historyInputSchema, historyHandler, READ_LOCAL);
+register(rollbackName, rollbackDescription, rollbackInputSchema, rollbackHandler, WRITE_LOCAL);
+register(templateName, templateDescription, templateInputSchema, templateHandler, WRITE_LOCAL_IDEMPOTENT);
+register(saveDraftName, saveDraftDescription, saveDraftInputSchema, saveDraftHandler, WRITE_LOCAL);
+register(submitName, submitDescription, submitInputSchema, submitHandler, WRITE_LOCAL);
+register(getFormName, getFormDescription, getFormInputSchema, getFormHandler, READ_LOCAL);
+register(proposeName, proposeDescription, proposeInputSchema, proposeHandler, WRITE_LOCAL);
+register(confirmName, confirmDescription, confirmInputSchema, confirmHandler, WRITE_LOCAL);
+register(name8, description8, inputSchema8, handler8, READ_LOCAL);
+register(name7, description7, inputSchema7, handler7, READ_LOCAL);
+register(requestName, requestDescription, requestInputSchema, requestHandler, WRITE_LOCAL);
+register(decideName, decideDescription, decideInputSchema, decideHandler, WRITE_LOCAL);
+register(getName5, getDescription5, getInputSchema5, getHandler5, READ_LOCAL);
+register(listName3, listDescription3, listInputSchema3, listHandler3, READ_LOCAL);
+register(name9, description9, inputSchema9, handler9, WRITE_LOCAL);
+register(name10, description10, inputSchema10, handler10, READ_LOCAL);
+register(name11, description11, inputSchema11, handler11, READ_LOCAL);
 await server.connect(new StdioServerTransport);
 process.stderr.write(`mediaops: MCP server ready (gate-a)
 `);

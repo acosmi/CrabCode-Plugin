@@ -13,12 +13,12 @@
     "form is describing a command that does not exist.",
     "",
     "Source: src/commands/plugin/parseArgs.ts :: parsePluginArgs",
-    "Product commit: 4c2635a95b8eb611c0cc9c241a263c6f9cfd1050",
-    "Exported: 2026-08-15"
+    "Product commit: 9c330b5a7e3313443e880b498aa28f4574ed00ae",
+    "Exported: 2026-12-18"
   ],
   "source": "src/commands/plugin/parseArgs.ts::parsePluginArgs",
-  "sourceCommit": "4c2635a95b8eb611c0cc9c241a263c6f9cfd1050",
-  "exportedOn": "2026-08-15",
+  "sourceCommit": "9c330b5a7e3313443e880b498aa28f4574ed00ae",
+  "exportedOn": "2026-12-18",
   "subcommands": [
     "help",
     "--help",

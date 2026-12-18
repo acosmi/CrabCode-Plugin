@@ -13,9 +13,12 @@ export const recommendationCatalog: RecommendationRule[] = [
       category: "mcp",
       title: "Browser automation MCP or plugin",
       why: "This repository has frontend signals, so browser-driven verification can catch layout, routing, and interaction regressions.",
-      install: "Resolve the browser automation integration from the configured CrabCode marketplace before enabling it.",
+      install: "Check marketplace availability before enabling: the official marketplace `playwright` MCP connector is currently in 【连接暂停】 (paused) status; use local Playwright CLI or wait until the connector resumes.",
       priority: 91,
       evidence,
+      caveats: [
+        "官方市场 `playwright` MCP 插件当前处于【连接暂停】状态（不随包下发 `.mcp.json`）；启用前请先确认恢复状态或改用本地测试命令。",
+      ],
     }),
   },
   {
@@ -29,9 +32,12 @@ export const recommendationCatalog: RecommendationRule[] = [
       category: "mcp",
       title: "Repository hosting MCP",
       why: "CI configuration suggests pull request and workflow context would be useful when reviewing changes.",
-      install: "Connect the repository MCP only if this workspace needs issue, pull request, or action visibility.",
+      install: "Verify marketplace availability first: the official marketplace `github` and `gitlab` MCP connectors are currently in 【连接暂停】 (paused) status; use `gh` / `glab` CLI until those connectors resume.",
       priority: 74,
       evidence,
+      caveats: [
+        "官方市场 `github` / `gitlab` MCP 插件当前处于【连接暂停】状态（不随包下发 `.mcp.json`）；在恢复前建议直接使用本地 `gh` / `glab` CLI。",
+      ],
     }),
   },
   {
