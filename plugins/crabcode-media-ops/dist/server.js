@@ -10572,490 +10572,6 @@ var init_zod = __esm(() => {
   init_external();
 });
 
-// src/storage.ts
-import { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "crypto";
-import { existsSync, mkdirSync, readFileSync } from "fs";
-import { mkdir } from "fs/promises";
-import { tmpdir } from "os";
-import { join } from "path";
-function resolveDataDir() {
-  const fromEnv = process.env.MEDIAOPS_DATA_DIR;
-  if (fromEnv && fromEnv.trim())
-    return { dir: fromEnv, usedFallback: false };
-  return { dir: FALLBACK_DIR, usedFallback: true };
-}
-function dataDir() {
-  return resolveDataDir().dir;
-}
-function storageWarnings() {
-  const warnings = [];
-  if (resolveDataDir().usedFallback)
-    warnings.push("MEDIAOPS_DATA_DIR is not set; using a temporary directory. Stored data is not durable across restarts.");
-  if (process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT === "I_ACCEPT_UNVERIFIED_HISTORY") {
-    warnings.push("Unverified legacy JSONL import is explicitly enabled; records are re-chained on import, but their pre-migration history cannot be authenticated.");
-  }
-  return warnings;
-}
-async function ensureDir(dir) {
-  if (!existsSync(dir))
-    await mkdir(dir, { recursive: true });
-}
-function databasePath() {
-  return join(dataDir(), SQLITE_FILE);
-}
-function codeUnitCompare(left, right) {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-function canonicalize(value) {
-  if (Array.isArray(value))
-    return value.map(canonicalize);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([left], [right]) => codeUnitCompare(left, right)).map(([key, item]) => [key, canonicalize(item)]));
-  }
-  return value;
-}
-function hashRecord(record3) {
-  return createHash("sha256").update(JSON.stringify(canonicalize(record3))).digest("hex");
-}
-function openDatabase() {
-  mkdirSync(dataDir(), { recursive: true });
-  const database = new Database(databasePath(), { create: true, strict: true });
-  database.exec(`
-    PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
-    PRAGMA foreign_keys = ON;
-    PRAGMA synchronous = FULL;
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS records (
-      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-      collection TEXT NOT NULL,
-      id TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      previous_record_hash TEXT,
-      record_hash TEXT,
-      entity_key TEXT,
-      entity_version INTEGER,
-      payload TEXT NOT NULL,
-      UNIQUE(collection, entity_key, entity_version)
-    );
-    CREATE INDEX IF NOT EXISTS records_collection_sequence
-      ON records(collection, sequence);
-    CREATE INDEX IF NOT EXISTS records_collection_id
-      ON records(collection, id);
-    CREATE INDEX IF NOT EXISTS records_collection_entity
-      ON records(collection, entity_key, entity_version);
-    CREATE TABLE IF NOT EXISTS collection_heads (
-      collection TEXT PRIMARY KEY,
-      record_hash TEXT NOT NULL,
-      record_count INTEGER NOT NULL CHECK(record_count > 0)
-    );
-    CREATE TABLE IF NOT EXISTS entity_heads (
-      collection TEXT NOT NULL,
-      entity_key TEXT NOT NULL,
-      entity_version INTEGER NOT NULL CHECK(entity_version > 0),
-      record_hash TEXT NOT NULL,
-      PRIMARY KEY(collection, entity_key)
-    );
-    CREATE TABLE IF NOT EXISTS entity_leases (
-      collection TEXT NOT NULL,
-      entity_key TEXT NOT NULL,
-      owner TEXT NOT NULL,
-      acquired_at TEXT NOT NULL,
-      expires_at TEXT NOT NULL,
-      PRIMARY KEY(collection, entity_key)
-    );
-    CREATE TABLE IF NOT EXISTS storage_migrations (
-      migration_key TEXT PRIMARY KEY,
-      completed_at TEXT NOT NULL,
-      imported_records INTEGER NOT NULL
-    );
-  `);
-  const integrity = database.query("PRAGMA quick_check(1)").get();
-  if (!integrity || integrity.quick_check !== "ok") {
-    database.close();
-    throw new StorageCorruptionError(`SQLite quick_check failed: ${integrity?.quick_check ?? "no result"}`);
-  }
-  return database;
-}
-function legacyCollectionPath(collection) {
-  return join(dataDir(), `${collection}.jsonl`);
-}
-function legacyHeadPath(collection) {
-  return join(dataDir(), `${collection}.head.json`);
-}
-function parseStoredLine(collection, line, index) {
-  let parsed;
-  try {
-    parsed = JSON.parse(line);
-  } catch (error2) {
-    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is malformed JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is not a JSON object.`);
-  }
-  const record3 = parsed;
-  if (typeof record3.id !== "string" || typeof record3.createdAt !== "string") {
-    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is missing id or createdAt.`);
-  }
-  return record3;
-}
-function verifyRecordSequence(collection, records, expectedHead) {
-  let previousNewHash = null;
-  for (const [index, record3] of records.entries()) {
-    if (record3.recordHash !== undefined) {
-      if (!/^[a-f0-9]{64}$/.test(record3.recordHash)) {
-        throw new StorageCorruptionError(`${collection} record ${index + 1} has an invalid recordHash.`);
-      }
-      const { recordHash, ...payload } = record3;
-      const actual = hashRecord(payload);
-      if (actual !== recordHash) {
-        throw new StorageCorruptionError(`${collection} record ${index + 1} failed recordHash verification.`);
-      }
-      if ((record3.previousRecordHash ?? null) !== previousNewHash) {
-        throw new StorageCorruptionError(`${collection} record ${index + 1} breaks the record hash chain.`);
-      }
-      previousNewHash = recordHash;
-    } else if (previousNewHash !== null) {
-      throw new StorageCorruptionError(`${collection} record ${index + 1} is unhashed after hashed records began.`);
-    }
-  }
-  if (previousNewHash !== null) {
-    if (!expectedHead || expectedHead.record_hash !== previousNewHash || expectedHead.record_count !== records.length) {
-      throw new StorageCorruptionError(`${collection} head does not match the record tail/count.`);
-    }
-  } else if (expectedHead) {
-    throw new StorageCorruptionError(`${collection} has a head record but no hashed records.`);
-  }
-}
-function readLegacyRecords(collection) {
-  const path = legacyCollectionPath(collection);
-  const headPath = legacyHeadPath(collection);
-  if (!existsSync(path)) {
-    if (existsSync(headPath))
-      throw new StorageCorruptionError(`${collection} legacy head exists but its JSONL file is missing.`);
-    return { records: [], head: null, historyVerified: true };
-  }
-  const records = readFileSync(path, "utf8").split(`
-`).map((line, index) => ({ line, index })).filter(({ line }) => line.trim()).map(({ line, index }) => parseStoredLine(collection, line, index));
-  let head = null;
-  if (existsSync(headPath)) {
-    let parsed;
-    try {
-      parsed = JSON.parse(readFileSync(headPath, "utf8"));
-    } catch (error2) {
-      throw new StorageCorruptionError(`${collection} legacy head is malformed (${error2 instanceof Error ? error2.message : String(error2)}).`);
-    }
-    if (!parsed || typeof parsed !== "object" || parsed.collection !== collection || typeof parsed.recordHash !== "string" || !Number.isInteger(parsed.recordCount)) {
-      throw new StorageCorruptionError(`${collection} legacy head has an invalid shape.`);
-    }
-    head = { record_hash: parsed.recordHash, record_count: parsed.recordCount };
-  }
-  verifyRecordSequence(collection, records, head);
-  const historyVerified = records.every((record3) => typeof record3.recordHash === "string");
-  if (!historyVerified && process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT !== "I_ACCEPT_UNVERIFIED_HISTORY") {
-    throw new StorageCorruptionError(`${collection} legacy JSONL contains records without a verifiable hash chain. Refuse automatic import; inspect and back up the data, then set MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT=I_ACCEPT_UNVERIFIED_HISTORY only if accepting unauthenticated pre-migration history.`);
-  }
-  return { records, head, historyVerified };
-}
-function legacyEntity(collection, record3, versions2) {
-  const candidate = collection === "content" ? record3.contentId : collection === "approvals" ? record3.approvalId : collection === "originality-scans" ? record3.scanId : collection === "delivery-manifests" ? record3.deliveryId : null;
-  if (typeof candidate !== "string" || !candidate)
-    return null;
-  const explicit = collection === "content" && Number.isInteger(record3.revision) ? Number(record3.revision) : null;
-  const next = explicit ?? (versions2.get(candidate) ?? 0) + 1;
-  versions2.set(candidate, next);
-  return { entityKey: candidate, entityVersion: next };
-}
-function ensureLegacyImported(database, collection) {
-  const key = `legacy-jsonl-v1:${collection}`;
-  const done = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
-  if (done)
-    return;
-  const legacy = readLegacyRecords(collection);
-  const migrate = database.transaction(() => {
-    const recheck = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
-    if (recheck)
-      return;
-    const existing = database.query("SELECT COUNT(*) AS count FROM records WHERE collection = ?").get(collection)?.count ?? 0;
-    if (existing > 0 && legacy.records.length > 0) {
-      throw new StorageCorruptionError(`${collection} has both unmigrated JSONL and SQLite records.`);
-    }
-    if (existing === 0 && legacy.records.length > 0) {
-      const versions2 = new Map;
-      const insert = database.prepare(`
-        INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      let migratedHead = legacy.head;
-      let migratedPreviousHash = null;
-      for (const original of legacy.records) {
-        let record3 = original;
-        if (!legacy.historyVerified) {
-          const clean = { ...original };
-          delete clean.previousRecordHash;
-          delete clean.recordHash;
-          const base = { ...clean, previousRecordHash: migratedPreviousHash };
-          const recordHash = hashRecord(base);
-          record3 = { ...base, recordHash };
-          migratedPreviousHash = recordHash;
-        }
-        const entity = legacyEntity(collection, record3, versions2);
-        insert.run(collection, record3.id, record3.createdAt, record3.previousRecordHash ?? null, record3.recordHash ?? null, entity?.entityKey ?? null, entity?.entityVersion ?? null, JSON.stringify(record3));
-        if (entity && record3.recordHash) {
-          database.run(`
-            INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(collection, entity_key) DO UPDATE SET
-              entity_version = excluded.entity_version,
-              record_hash = excluded.record_hash
-          `, [collection, entity.entityKey, entity.entityVersion, record3.recordHash]);
-        }
-      }
-      if (!legacy.historyVerified && migratedPreviousHash) {
-        migratedHead = { record_hash: migratedPreviousHash, record_count: legacy.records.length };
-      }
-      if (migratedHead) {
-        database.run("INSERT INTO collection_heads(collection, record_hash, record_count) VALUES (?, ?, ?)", [collection, migratedHead.record_hash, migratedHead.record_count]);
-      }
-    }
-    database.run("INSERT INTO storage_migrations(migration_key, completed_at, imported_records) VALUES (?, ?, ?)", [key, new Date().toISOString(), legacy.records.length]);
-  });
-  migrate.immediate();
-}
-function readAllFromDatabase(database, collection) {
-  const rows = database.query(`
-    SELECT sequence, id, previous_record_hash, record_hash, entity_key, entity_version, payload
-    FROM records WHERE collection = ? ORDER BY sequence ASC
-  `).all(collection);
-  const records = rows.map((row, index) => {
-    let record3;
-    try {
-      record3 = JSON.parse(row.payload);
-    } catch (error2) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has malformed payload JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
-    }
-    if (!record3 || typeof record3 !== "object" || Array.isArray(record3) || record3.id !== row.id) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} payload/id mismatch.`);
-    }
-    if ((record3.previousRecordHash ?? null) !== row.previous_record_hash || (record3.recordHash ?? null) !== row.record_hash) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} hash columns do not match its payload.`);
-    }
-    if (row.entity_key === null !== (row.entity_version === null)) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has a partial entity binding.`);
-    }
-    if (row.entity_version !== null && (!Number.isInteger(row.entity_version) || row.entity_version < 1)) {
-      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has an invalid entity version.`);
-    }
-    if (typeof record3.createdAt !== "string") {
-      throw new StorageCorruptionError(`${collection} SQLite row ${index + 1} is missing createdAt.`);
-    }
-    return record3;
-  });
-  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
-  verifyRecordSequence(collection, records, head);
-  return records;
-}
-function closeSafely(database) {
-  try {
-    database.close();
-  } catch {}
-}
-function appendRecordInDatabase(database, collection, record3, guard) {
-  const all = readAllFromDatabase(database, collection);
-  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
-  if (guard) {
-    database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [new Date().toISOString()]);
-    if (guard.requireNoLease) {
-      const lease = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
-      if (lease)
-        throw new StorageLeaseError(`${collection}/${guard.entityKey} is leased by ${lease.owner} until ${lease.expires_at}.`);
-    }
-    const current = database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
-    const actualVersion = current?.entity_version ?? null;
-    if (actualVersion !== guard.expectedEntityVersion) {
-      throw new StorageConflictError(`${collection}/${guard.entityKey} expected entity version ${guard.expectedEntityVersion ?? "none"}, current is ${actualVersion ?? "none"}.`);
-    }
-  }
-  const previousRecordHash = head?.record_hash ?? null;
-  const clean = { ...record3 };
-  delete clean.recordHash;
-  delete clean.previousRecordHash;
-  const base = {
-    ...clean,
-    id: typeof clean.id === "string" ? clean.id : randomUUID(),
-    createdAt: typeof clean.createdAt === "string" ? clean.createdAt : new Date().toISOString(),
-    previousRecordHash
-  };
-  const recordHash = hashRecord(base);
-  const stored = { ...base, recordHash };
-  const entityVersion = guard ? guard.entityVersion ?? (guard.expectedEntityVersion ?? 0) + 1 : null;
-  if (guard && entityVersion !== (guard.expectedEntityVersion ?? 0) + 1) {
-    throw new StorageConflictError(`${collection}/${guard.entityKey} entity versions must advance exactly once.`);
-  }
-  database.run(`
-    INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `, [
-    collection,
-    stored.id,
-    stored.createdAt,
-    stored.previousRecordHash ?? null,
-    recordHash,
-    guard?.entityKey ?? null,
-    entityVersion,
-    JSON.stringify(stored)
-  ]);
-  database.run(`
-    INSERT INTO collection_heads(collection, record_hash, record_count)
-    VALUES (?, ?, ?)
-    ON CONFLICT(collection) DO UPDATE SET
-      record_hash = excluded.record_hash,
-      record_count = excluded.record_count
-  `, [collection, recordHash, all.length + 1]);
-  if (guard) {
-    database.run(`
-      INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(collection, entity_key) DO UPDATE SET
-        entity_version = excluded.entity_version,
-        record_hash = excluded.record_hash
-    `, [collection, guard.entityKey, entityVersion, recordHash]);
-  }
-  return stored;
-}
-async function appendRecordsAtomically(entries) {
-  if (!entries.length)
-    return [];
-  const database = openDatabase();
-  try {
-    for (const collection of [...new Set(entries.map((entry) => entry.collection))].sort())
-      ensureLegacyImported(database, collection);
-    let output = [];
-    const append = database.transaction(() => {
-      output = entries.map((entry) => appendRecordInDatabase(database, entry.collection, entry.record, entry.guard));
-    });
-    append.immediate();
-    return output;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function listRecords(collection, filter) {
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    const all = readAllFromDatabase(database, collection);
-    if (!filter)
-      return all;
-    const keys = Object.keys(filter);
-    return all.filter((record3) => keys.every((key) => record3[key] === filter[key]));
-  } finally {
-    closeSafely(database);
-  }
-}
-async function getRecord(collection, id) {
-  const all = await listRecords(collection);
-  return all.find((record3) => record3.id === id) ?? null;
-}
-async function getEntityVersion(collection, entityKey) {
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    readAllFromDatabase(database, collection);
-    return database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, entityKey)?.entity_version ?? null;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function acquireEntityLease(collection, entityKey, owner, ttlMs = 30000) {
-  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
-    throw new Error("lease ttl must be between 1 and 300 seconds");
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    let lease = null;
-    const acquire = database.transaction(() => {
-      const now = new Date;
-      const acquiredAt = now.toISOString();
-      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
-      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [acquiredAt]);
-      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, entityKey);
-      if (current)
-        return;
-      database.run("INSERT INTO entity_leases(collection, entity_key, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?)", [collection, entityKey, owner, acquiredAt, expiresAt]);
-      lease = { collection, entityKey, owner, acquiredAt, expiresAt };
-    });
-    acquire.immediate();
-    return lease;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function renewEntityLease(collection, entityKey, owner, ttlMs = 30000) {
-  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
-    throw new Error("lease ttl must be between 1 and 300 seconds");
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    let lease = null;
-    const renew = database.transaction(() => {
-      const now = new Date;
-      const nowIso = now.toISOString();
-      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [nowIso]);
-      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?").get(collection, entityKey, owner);
-      if (!current)
-        return;
-      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
-      database.run("UPDATE entity_leases SET expires_at = ? WHERE collection = ? AND entity_key = ? AND owner = ?", [expiresAt, collection, entityKey, owner]);
-      lease = { collection, entityKey, owner, acquiredAt: current.acquired_at, expiresAt };
-    });
-    renew.immediate();
-    return lease;
-  } finally {
-    closeSafely(database);
-  }
-}
-async function releaseEntityLease(collection, entityKey, owner) {
-  const database = openDatabase();
-  try {
-    ensureLegacyImported(database, collection);
-    let released = false;
-    const release = database.transaction(() => {
-      const result = database.run("DELETE FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?", [collection, entityKey, owner]);
-      released = result.changes === 1;
-    });
-    release.immediate();
-    return released;
-  } finally {
-    closeSafely(database);
-  }
-}
-var StorageCorruptionError, StorageConflictError, StorageLeaseError, FALLBACK_DIR, SQLITE_FILE = "mediaops.sqlite", BUSY_TIMEOUT_MS = 1e4;
-var init_storage = __esm(() => {
-  StorageCorruptionError = class StorageCorruptionError extends Error {
-    code = "STORAGE_CORRUPT";
-    constructor(message) {
-      super(message);
-      this.name = "StorageCorruptionError";
-    }
-  };
-  StorageConflictError = class StorageConflictError extends Error {
-    code = "STORAGE_CONFLICT";
-    constructor(message) {
-      super(message);
-      this.name = "StorageConflictError";
-    }
-  };
-  StorageLeaseError = class StorageLeaseError extends Error {
-    code = "STORAGE_ENTITY_LEASED";
-    constructor(message) {
-      super(message);
-      this.name = "StorageLeaseError";
-    }
-  };
-  FALLBACK_DIR = join(tmpdir(), "crabcode-media-ops-data");
-});
-
 // package.json
 var package_default;
 var init_package = __esm(() => {
@@ -29176,12 +28692,12 @@ var init_artifacts = __esm(() => {
 
 // src/qa/delivery-qa.ts
 import { spawn } from "child_process";
-import { existsSync as existsSync3 } from "fs";
+import { accessSync, constants as constants3, existsSync as existsSync3, statSync } from "fs";
 import { createServer } from "http";
 import { createRequire } from "module";
 import { lstat, mkdir as mkdir2, readFile as readFile2, realpath, rm, stat, unlink, writeFile as writeFile2 } from "fs/promises";
 import { tmpdir as tmpdir2 } from "os";
-import { dirname, extname as extname2, isAbsolute, join as join4, relative as relative2, resolve as resolve2, sep as sep2 } from "path";
+import { delimiter, dirname, extname as extname2, isAbsolute, join as join4, relative as relative2, resolve as resolve2, sep as sep2 } from "path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL } from "url";
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -29198,11 +28714,11 @@ function qaCandidateRoots() {
     return [{ source: "env:MEDIAOPS_QA_RUNTIME_DIR", rawPath: resolve2(envRoot), external: true }];
   }
   const roots = [];
-  const dataDirInfo = resolveDataDir();
-  if (!dataDirInfo.usedFallback) {
+  const explicitDataDir = process.env.MEDIAOPS_DATA_DIR?.trim();
+  if (explicitDataDir) {
     roots.push({
       source: "data-dir:qa-runtime",
-      rawPath: resolve2(dataDirInfo.dir, "qa-runtime"),
+      rawPath: resolve2(explicitDataDir, "qa-runtime"),
       external: true
     });
   }
@@ -29500,9 +29016,33 @@ async function loadAxeBuilder() {
     throw new Error(`qa_infrastructure_failed: DEPENDENCY_NOT_READY failed to load @axe-core/playwright (${errorMessage(error2)})`);
   }
 }
+function findExecutableOnPath(binName) {
+  if (typeof Bun !== "undefined" && typeof Bun.which === "function") {
+    return Bun.which(binName) ?? null;
+  }
+  const rawPath = process.env.PATH || process.env.Path || "";
+  if (!rawPath)
+    return null;
+  const extensions = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").map((ext) => ext.trim()).filter(Boolean) : [""];
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir)
+      continue;
+    for (const ext of extensions) {
+      const candidateName = ext && !binName.toLowerCase().endsWith(ext.toLowerCase()) ? `${binName}${ext}` : binName;
+      const candidate = resolve2(dir, candidateName);
+      try {
+        if (!statSync(candidate).isFile())
+          continue;
+        accessSync(candidate, process.platform === "win32" ? constants3.F_OK : constants3.X_OK);
+        return candidate;
+      } catch {}
+    }
+  }
+  return null;
+}
 async function probeJavaRuntime(javaBinOverride) {
   const rawBin = (javaBinOverride ?? process.env.MEDIAOPS_QA_JAVA?.trim()) || "java";
-  const executable = isAbsolute(rawBin) ? existsSync3(rawBin) ? rawBin : null : Bun.which(rawBin) ?? null;
+  const executable = isAbsolute(rawBin) ? existsSync3(rawBin) ? rawBin : null : findExecutableOnPath(rawBin);
   if (!executable) {
     return {
       installed: false,
@@ -30383,7 +29923,6 @@ async function runDeliveryQa(artifactRoot, htmlRelativePath) {
 }
 var REQUIRED_PLAYWRIGHT_VERSION = "1.61.1", REQUIRED_AXE_VERSION = "4.12.1", REQUIRED_VNU_VERSION = "26.7.15", REQUIRED_CHROMIUM_VERSION = "149.0.7827.55", REQUIRED_JAVA_MAJOR = 17, QA_PACKAGE_VERSIONS, REQUIRED_CHROMIUM_VERSION_REGEX, BROWSER_LAUNCH_TIMEOUT_MS = 45000, PAGE_GOTO_TIMEOUT_MS = 30000, BROWSER_SEGMENT_TIMEOUT_MS = 120000, CROSS_PROCESS_LOCK_STALE_MS = 600000, CROSS_PROCESS_LOCK_WAIT_MS = 180000, CROSS_PROCESS_LOCK_PATH, sharedBrowser = null, sharedBrowserLaunch = null, sharedBrowserExecutable, browserHooksInstalled = false, VIEWPORTS, COLOR_SCHEMES, WHITE = "rgb(255, 255, 255)", MAX_CONCURRENT_QA_RUNS = 1, activeQaRuns = 0, qaWaiters, qaRootQueues;
 var init_delivery_qa = __esm(() => {
-  init_storage();
   init_artifacts();
   QA_PACKAGE_VERSIONS = Object.freeze({
     "@playwright/test": REQUIRED_PLAYWRIGHT_VERSION,
@@ -39647,11 +39186,498 @@ function platformIds() {
 }
 
 // src/sources/index.ts
-init_storage();
-init_domain();
 import { createHash as createHash3 } from "crypto";
 import { readFileSync as readFileSync2, existsSync as existsSync2 } from "fs";
 import { join as join2 } from "path";
+
+// src/storage.ts
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "crypto";
+import { existsSync, mkdirSync, readFileSync } from "fs";
+import { mkdir } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
+
+class StorageCorruptionError extends Error {
+  code = "STORAGE_CORRUPT";
+  constructor(message) {
+    super(message);
+    this.name = "StorageCorruptionError";
+  }
+}
+
+class StorageConflictError extends Error {
+  code = "STORAGE_CONFLICT";
+  constructor(message) {
+    super(message);
+    this.name = "StorageConflictError";
+  }
+}
+
+class StorageLeaseError extends Error {
+  code = "STORAGE_ENTITY_LEASED";
+  constructor(message) {
+    super(message);
+    this.name = "StorageLeaseError";
+  }
+}
+var FALLBACK_DIR = join(tmpdir(), "crabcode-media-ops-data");
+var SQLITE_FILE = "mediaops.sqlite";
+var BUSY_TIMEOUT_MS = 1e4;
+function resolveDataDir() {
+  const fromEnv = process.env.MEDIAOPS_DATA_DIR;
+  if (fromEnv && fromEnv.trim())
+    return { dir: fromEnv, usedFallback: false };
+  return { dir: FALLBACK_DIR, usedFallback: true };
+}
+function dataDir() {
+  return resolveDataDir().dir;
+}
+function storageWarnings() {
+  const warnings = [];
+  if (resolveDataDir().usedFallback)
+    warnings.push("MEDIAOPS_DATA_DIR is not set; using a temporary directory. Stored data is not durable across restarts.");
+  if (process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT === "I_ACCEPT_UNVERIFIED_HISTORY") {
+    warnings.push("Unverified legacy JSONL import is explicitly enabled; records are re-chained on import, but their pre-migration history cannot be authenticated.");
+  }
+  return warnings;
+}
+async function ensureDir(dir) {
+  if (!existsSync(dir))
+    await mkdir(dir, { recursive: true });
+}
+function databasePath() {
+  return join(dataDir(), SQLITE_FILE);
+}
+function codeUnitCompare(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+function canonicalize(value) {
+  if (Array.isArray(value))
+    return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([left], [right]) => codeUnitCompare(left, right)).map(([key, item]) => [key, canonicalize(item)]));
+  }
+  return value;
+}
+function hashRecord(record3) {
+  return createHash("sha256").update(JSON.stringify(canonicalize(record3))).digest("hex");
+}
+function openDatabase() {
+  mkdirSync(dataDir(), { recursive: true });
+  const database = new Database(databasePath(), { create: true, strict: true });
+  database.exec(`
+    PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
+    PRAGMA foreign_keys = ON;
+    PRAGMA synchronous = FULL;
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS records (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+      collection TEXT NOT NULL,
+      id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      previous_record_hash TEXT,
+      record_hash TEXT,
+      entity_key TEXT,
+      entity_version INTEGER,
+      payload TEXT NOT NULL,
+      UNIQUE(collection, entity_key, entity_version)
+    );
+    CREATE INDEX IF NOT EXISTS records_collection_sequence
+      ON records(collection, sequence);
+    CREATE INDEX IF NOT EXISTS records_collection_id
+      ON records(collection, id);
+    CREATE INDEX IF NOT EXISTS records_collection_entity
+      ON records(collection, entity_key, entity_version);
+    CREATE TABLE IF NOT EXISTS collection_heads (
+      collection TEXT PRIMARY KEY,
+      record_hash TEXT NOT NULL,
+      record_count INTEGER NOT NULL CHECK(record_count > 0)
+    );
+    CREATE TABLE IF NOT EXISTS entity_heads (
+      collection TEXT NOT NULL,
+      entity_key TEXT NOT NULL,
+      entity_version INTEGER NOT NULL CHECK(entity_version > 0),
+      record_hash TEXT NOT NULL,
+      PRIMARY KEY(collection, entity_key)
+    );
+    CREATE TABLE IF NOT EXISTS entity_leases (
+      collection TEXT NOT NULL,
+      entity_key TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      acquired_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY(collection, entity_key)
+    );
+    CREATE TABLE IF NOT EXISTS storage_migrations (
+      migration_key TEXT PRIMARY KEY,
+      completed_at TEXT NOT NULL,
+      imported_records INTEGER NOT NULL
+    );
+  `);
+  const integrity = database.query("PRAGMA quick_check(1)").get();
+  if (!integrity || integrity.quick_check !== "ok") {
+    database.close();
+    throw new StorageCorruptionError(`SQLite quick_check failed: ${integrity?.quick_check ?? "no result"}`);
+  }
+  return database;
+}
+function legacyCollectionPath(collection) {
+  return join(dataDir(), `${collection}.jsonl`);
+}
+function legacyHeadPath(collection) {
+  return join(dataDir(), `${collection}.head.json`);
+}
+function parseStoredLine(collection, line, index) {
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch (error2) {
+    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is malformed JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is not a JSON object.`);
+  }
+  const record3 = parsed;
+  if (typeof record3.id !== "string" || typeof record3.createdAt !== "string") {
+    throw new StorageCorruptionError(`${collection}.jsonl line ${index + 1} is missing id or createdAt.`);
+  }
+  return record3;
+}
+function verifyRecordSequence(collection, records, expectedHead) {
+  let previousNewHash = null;
+  for (const [index, record3] of records.entries()) {
+    if (record3.recordHash !== undefined) {
+      if (!/^[a-f0-9]{64}$/.test(record3.recordHash)) {
+        throw new StorageCorruptionError(`${collection} record ${index + 1} has an invalid recordHash.`);
+      }
+      const { recordHash, ...payload } = record3;
+      const actual = hashRecord(payload);
+      if (actual !== recordHash) {
+        throw new StorageCorruptionError(`${collection} record ${index + 1} failed recordHash verification.`);
+      }
+      if ((record3.previousRecordHash ?? null) !== previousNewHash) {
+        throw new StorageCorruptionError(`${collection} record ${index + 1} breaks the record hash chain.`);
+      }
+      previousNewHash = recordHash;
+    } else if (previousNewHash !== null) {
+      throw new StorageCorruptionError(`${collection} record ${index + 1} is unhashed after hashed records began.`);
+    }
+  }
+  if (previousNewHash !== null) {
+    if (!expectedHead || expectedHead.record_hash !== previousNewHash || expectedHead.record_count !== records.length) {
+      throw new StorageCorruptionError(`${collection} head does not match the record tail/count.`);
+    }
+  } else if (expectedHead) {
+    throw new StorageCorruptionError(`${collection} has a head record but no hashed records.`);
+  }
+}
+function readLegacyRecords(collection) {
+  const path = legacyCollectionPath(collection);
+  const headPath = legacyHeadPath(collection);
+  if (!existsSync(path)) {
+    if (existsSync(headPath))
+      throw new StorageCorruptionError(`${collection} legacy head exists but its JSONL file is missing.`);
+    return { records: [], head: null, historyVerified: true };
+  }
+  const records = readFileSync(path, "utf8").split(`
+`).map((line, index) => ({ line, index })).filter(({ line }) => line.trim()).map(({ line, index }) => parseStoredLine(collection, line, index));
+  let head = null;
+  if (existsSync(headPath)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(headPath, "utf8"));
+    } catch (error2) {
+      throw new StorageCorruptionError(`${collection} legacy head is malformed (${error2 instanceof Error ? error2.message : String(error2)}).`);
+    }
+    if (!parsed || typeof parsed !== "object" || parsed.collection !== collection || typeof parsed.recordHash !== "string" || !Number.isInteger(parsed.recordCount)) {
+      throw new StorageCorruptionError(`${collection} legacy head has an invalid shape.`);
+    }
+    head = { record_hash: parsed.recordHash, record_count: parsed.recordCount };
+  }
+  verifyRecordSequence(collection, records, head);
+  const historyVerified = records.every((record3) => typeof record3.recordHash === "string");
+  if (!historyVerified && process.env.MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT !== "I_ACCEPT_UNVERIFIED_HISTORY") {
+    throw new StorageCorruptionError(`${collection} legacy JSONL contains records without a verifiable hash chain. Refuse automatic import; inspect and back up the data, then set MEDIAOPS_ALLOW_UNVERIFIED_LEGACY_IMPORT=I_ACCEPT_UNVERIFIED_HISTORY only if accepting unauthenticated pre-migration history.`);
+  }
+  return { records, head, historyVerified };
+}
+function legacyEntity(collection, record3, versions2) {
+  const candidate = collection === "content" ? record3.contentId : collection === "approvals" ? record3.approvalId : collection === "originality-scans" ? record3.scanId : collection === "delivery-manifests" ? record3.deliveryId : null;
+  if (typeof candidate !== "string" || !candidate)
+    return null;
+  const explicit = collection === "content" && Number.isInteger(record3.revision) ? Number(record3.revision) : null;
+  const next = explicit ?? (versions2.get(candidate) ?? 0) + 1;
+  versions2.set(candidate, next);
+  return { entityKey: candidate, entityVersion: next };
+}
+function ensureLegacyImported(database, collection) {
+  const key = `legacy-jsonl-v1:${collection}`;
+  const done = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
+  if (done)
+    return;
+  const legacy = readLegacyRecords(collection);
+  const migrate = database.transaction(() => {
+    const recheck = database.query("SELECT migration_key FROM storage_migrations WHERE migration_key = ?").get(key);
+    if (recheck)
+      return;
+    const existing = database.query("SELECT COUNT(*) AS count FROM records WHERE collection = ?").get(collection)?.count ?? 0;
+    if (existing > 0 && legacy.records.length > 0) {
+      throw new StorageCorruptionError(`${collection} has both unmigrated JSONL and SQLite records.`);
+    }
+    if (existing === 0 && legacy.records.length > 0) {
+      const versions2 = new Map;
+      const insert = database.prepare(`
+        INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      let migratedHead = legacy.head;
+      let migratedPreviousHash = null;
+      for (const original of legacy.records) {
+        let record3 = original;
+        if (!legacy.historyVerified) {
+          const clean = { ...original };
+          delete clean.previousRecordHash;
+          delete clean.recordHash;
+          const base = { ...clean, previousRecordHash: migratedPreviousHash };
+          const recordHash = hashRecord(base);
+          record3 = { ...base, recordHash };
+          migratedPreviousHash = recordHash;
+        }
+        const entity = legacyEntity(collection, record3, versions2);
+        insert.run(collection, record3.id, record3.createdAt, record3.previousRecordHash ?? null, record3.recordHash ?? null, entity?.entityKey ?? null, entity?.entityVersion ?? null, JSON.stringify(record3));
+        if (entity && record3.recordHash) {
+          database.run(`
+            INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(collection, entity_key) DO UPDATE SET
+              entity_version = excluded.entity_version,
+              record_hash = excluded.record_hash
+          `, [collection, entity.entityKey, entity.entityVersion, record3.recordHash]);
+        }
+      }
+      if (!legacy.historyVerified && migratedPreviousHash) {
+        migratedHead = { record_hash: migratedPreviousHash, record_count: legacy.records.length };
+      }
+      if (migratedHead) {
+        database.run("INSERT INTO collection_heads(collection, record_hash, record_count) VALUES (?, ?, ?)", [collection, migratedHead.record_hash, migratedHead.record_count]);
+      }
+    }
+    database.run("INSERT INTO storage_migrations(migration_key, completed_at, imported_records) VALUES (?, ?, ?)", [key, new Date().toISOString(), legacy.records.length]);
+  });
+  migrate.immediate();
+}
+function readAllFromDatabase(database, collection) {
+  const rows = database.query(`
+    SELECT sequence, id, previous_record_hash, record_hash, entity_key, entity_version, payload
+    FROM records WHERE collection = ? ORDER BY sequence ASC
+  `).all(collection);
+  const records = rows.map((row, index) => {
+    let record3;
+    try {
+      record3 = JSON.parse(row.payload);
+    } catch (error2) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has malformed payload JSON (${error2 instanceof Error ? error2.message : String(error2)}).`);
+    }
+    if (!record3 || typeof record3 !== "object" || Array.isArray(record3) || record3.id !== row.id) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} payload/id mismatch.`);
+    }
+    if ((record3.previousRecordHash ?? null) !== row.previous_record_hash || (record3.recordHash ?? null) !== row.record_hash) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} hash columns do not match its payload.`);
+    }
+    if (row.entity_key === null !== (row.entity_version === null)) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has a partial entity binding.`);
+    }
+    if (row.entity_version !== null && (!Number.isInteger(row.entity_version) || row.entity_version < 1)) {
+      throw new StorageCorruptionError(`${collection} SQLite row ${row.sequence} has an invalid entity version.`);
+    }
+    if (typeof record3.createdAt !== "string") {
+      throw new StorageCorruptionError(`${collection} SQLite row ${index + 1} is missing createdAt.`);
+    }
+    return record3;
+  });
+  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
+  verifyRecordSequence(collection, records, head);
+  return records;
+}
+function closeSafely(database) {
+  try {
+    database.close();
+  } catch {}
+}
+function appendRecordInDatabase(database, collection, record3, guard) {
+  const all = readAllFromDatabase(database, collection);
+  const head = database.query("SELECT record_hash, record_count FROM collection_heads WHERE collection = ?").get(collection) ?? null;
+  if (guard) {
+    database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [new Date().toISOString()]);
+    if (guard.requireNoLease) {
+      const lease = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
+      if (lease)
+        throw new StorageLeaseError(`${collection}/${guard.entityKey} is leased by ${lease.owner} until ${lease.expires_at}.`);
+    }
+    const current = database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, guard.entityKey);
+    const actualVersion = current?.entity_version ?? null;
+    if (actualVersion !== guard.expectedEntityVersion) {
+      throw new StorageConflictError(`${collection}/${guard.entityKey} expected entity version ${guard.expectedEntityVersion ?? "none"}, current is ${actualVersion ?? "none"}.`);
+    }
+  }
+  const previousRecordHash = head?.record_hash ?? null;
+  const clean = { ...record3 };
+  delete clean.recordHash;
+  delete clean.previousRecordHash;
+  const base = {
+    ...clean,
+    id: typeof clean.id === "string" ? clean.id : randomUUID(),
+    createdAt: typeof clean.createdAt === "string" ? clean.createdAt : new Date().toISOString(),
+    previousRecordHash
+  };
+  const recordHash = hashRecord(base);
+  const stored = { ...base, recordHash };
+  const entityVersion = guard ? guard.entityVersion ?? (guard.expectedEntityVersion ?? 0) + 1 : null;
+  if (guard && entityVersion !== (guard.expectedEntityVersion ?? 0) + 1) {
+    throw new StorageConflictError(`${collection}/${guard.entityKey} entity versions must advance exactly once.`);
+  }
+  database.run(`
+    INSERT INTO records(collection, id, created_at, previous_record_hash, record_hash, entity_key, entity_version, payload)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    collection,
+    stored.id,
+    stored.createdAt,
+    stored.previousRecordHash ?? null,
+    recordHash,
+    guard?.entityKey ?? null,
+    entityVersion,
+    JSON.stringify(stored)
+  ]);
+  database.run(`
+    INSERT INTO collection_heads(collection, record_hash, record_count)
+    VALUES (?, ?, ?)
+    ON CONFLICT(collection) DO UPDATE SET
+      record_hash = excluded.record_hash,
+      record_count = excluded.record_count
+  `, [collection, recordHash, all.length + 1]);
+  if (guard) {
+    database.run(`
+      INSERT INTO entity_heads(collection, entity_key, entity_version, record_hash)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(collection, entity_key) DO UPDATE SET
+        entity_version = excluded.entity_version,
+        record_hash = excluded.record_hash
+    `, [collection, guard.entityKey, entityVersion, recordHash]);
+  }
+  return stored;
+}
+async function appendRecordsAtomically(entries) {
+  if (!entries.length)
+    return [];
+  const database = openDatabase();
+  try {
+    for (const collection of [...new Set(entries.map((entry) => entry.collection))].sort())
+      ensureLegacyImported(database, collection);
+    let output = [];
+    const append = database.transaction(() => {
+      output = entries.map((entry) => appendRecordInDatabase(database, entry.collection, entry.record, entry.guard));
+    });
+    append.immediate();
+    return output;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function listRecords(collection, filter) {
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    const all = readAllFromDatabase(database, collection);
+    if (!filter)
+      return all;
+    const keys = Object.keys(filter);
+    return all.filter((record3) => keys.every((key) => record3[key] === filter[key]));
+  } finally {
+    closeSafely(database);
+  }
+}
+async function getRecord(collection, id) {
+  const all = await listRecords(collection);
+  return all.find((record3) => record3.id === id) ?? null;
+}
+async function getEntityVersion(collection, entityKey) {
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    readAllFromDatabase(database, collection);
+    return database.query("SELECT entity_version, record_hash FROM entity_heads WHERE collection = ? AND entity_key = ?").get(collection, entityKey)?.entity_version ?? null;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function acquireEntityLease(collection, entityKey, owner, ttlMs = 30000) {
+  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
+    throw new Error("lease ttl must be between 1 and 300 seconds");
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    let lease = null;
+    const acquire = database.transaction(() => {
+      const now = new Date;
+      const acquiredAt = now.toISOString();
+      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [acquiredAt]);
+      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ?").get(collection, entityKey);
+      if (current)
+        return;
+      database.run("INSERT INTO entity_leases(collection, entity_key, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?)", [collection, entityKey, owner, acquiredAt, expiresAt]);
+      lease = { collection, entityKey, owner, acquiredAt, expiresAt };
+    });
+    acquire.immediate();
+    return lease;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function renewEntityLease(collection, entityKey, owner, ttlMs = 30000) {
+  if (!Number.isInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000)
+    throw new Error("lease ttl must be between 1 and 300 seconds");
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    let lease = null;
+    const renew = database.transaction(() => {
+      const now = new Date;
+      const nowIso = now.toISOString();
+      database.run("DELETE FROM entity_leases WHERE expires_at <= ?", [nowIso]);
+      const current = database.query("SELECT owner, acquired_at, expires_at FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?").get(collection, entityKey, owner);
+      if (!current)
+        return;
+      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+      database.run("UPDATE entity_leases SET expires_at = ? WHERE collection = ? AND entity_key = ? AND owner = ?", [expiresAt, collection, entityKey, owner]);
+      lease = { collection, entityKey, owner, acquiredAt: current.acquired_at, expiresAt };
+    });
+    renew.immediate();
+    return lease;
+  } finally {
+    closeSafely(database);
+  }
+}
+async function releaseEntityLease(collection, entityKey, owner) {
+  const database = openDatabase();
+  try {
+    ensureLegacyImported(database, collection);
+    let released = false;
+    const release = database.transaction(() => {
+      const result = database.run("DELETE FROM entity_leases WHERE collection = ? AND entity_key = ? AND owner = ?", [collection, entityKey, owner]);
+      released = result.changes === 1;
+    });
+    release.immediate();
+    return released;
+  } finally {
+    closeSafely(database);
+  }
+}
+
+// src/sources/index.ts
+init_domain();
 
 // src/outbound.ts
 import { lookup } from "dns/promises";
@@ -40404,7 +40430,6 @@ async function handler(_args = {}, principal) {
 }
 
 // src/tools/doctor.ts
-init_storage();
 init_domain();
 init_delivery_qa();
 import { existsSync as existsSync4 } from "fs";
@@ -40835,7 +40860,6 @@ import { lstat as lstat2, readFile as readFile3, realpath as realpath2 } from "f
 import { isAbsolute as isAbsolute2, relative as relative3, resolve as resolve3 } from "path";
 init_domain();
 init_article_doc();
-init_storage();
 
 // src/tools/editorial-review.ts
 init_zod();
@@ -40995,20 +41019,17 @@ function factualCompatibility(subject, evidence) {
 }
 
 // src/tools/editorial-review.ts
-init_storage();
 init_article_doc();
 
 // src/tools/originality.ts
 init_zod();
 import { randomUUID as randomUUID3 } from "crypto";
 init_domain();
-init_storage();
 
 // src/tools/references.ts
 init_zod();
 import { randomUUID as randomUUID2 } from "crypto";
 init_domain();
-init_storage();
 var registerSchema = exports_external.object({
   role: ReferenceRoleSchema,
   rightsStatus: exports_external.enum(["owned", "licensed", "public_domain", "unknown"]),
@@ -41556,7 +41577,6 @@ function originalityScanPasses(scan) {
 init_zod();
 import { randomUUID as randomUUID5 } from "crypto";
 init_domain();
-init_storage();
 
 // src/tools/research-capture.ts
 import { createHash as createHash6, randomUUID as randomUUID4 } from "crypto";
@@ -50189,7 +50209,6 @@ function rehypeParse(options) {
 init_unified();
 init_zod();
 init_domain();
-init_storage();
 var MAX_CAPTURE_BYTES = 2000000;
 var MAX_REDIRECTS = 5;
 var FETCH_TIMEOUT_MS2 = 12000;
@@ -51399,7 +51418,6 @@ import { copyFile, lstat as lstat3, mkdir as mkdir4, readFile as readFile4, real
 import { basename, isAbsolute as isAbsolute3, join as join7, relative as relative4, resolve as resolve5 } from "path";
 init_domain();
 init_renderer();
-init_storage();
 function resolveMediaOpsQaMode(env2 = process.env) {
   const raw2 = env2.MEDIAOPS_QA_MODE?.trim().toLowerCase();
   if (!raw2 || raw2 === "full")
@@ -51944,7 +51962,6 @@ import { copyFile as copyFile2, lstat as lstat4, mkdir as mkdir5, readFile as re
 import { basename as basename2, join as join9 } from "path";
 init_domain();
 init_renderer();
-init_storage();
 
 // src/tools/profiles.ts
 init_zod();
@@ -51953,7 +51970,6 @@ import { randomUUID as randomUUID9 } from "crypto";
 import { existsSync as existsSync5 } from "fs";
 import { readFile as readFile5, readdir, rename as rename2, writeFile as writeFile6 } from "fs/promises";
 import { join as join8 } from "path";
-init_storage();
 var ProfileVersionSchema = exports_external.string().regex(/^v-[0-9]{10,17}-[a-f0-9]{8}$/, "profile version must be a generated immutable version id");
 var ProfileReferenceSchema = exports_external.object({
   referenceId: exports_external.string().uuid(),
@@ -52675,7 +52691,6 @@ async function exportDraftHandler(args) {
 init_zod();
 import { join as join10 } from "path";
 init_article_doc();
-init_storage();
 var name8 = "mediaops.preview.create";
 var description8 = "Return the exact verified HTML-primary delivery candidate for preview. It never rerenders or creates an approval-divergent preview.";
 var inputSchema8 = {
@@ -52723,7 +52738,6 @@ async function handler8(args) {
 init_zod();
 import { randomUUID as randomUUID11 } from "crypto";
 init_domain();
-init_storage();
 var approvalSchema = exports_external.object({
   schemaVersion: exports_external.literal(3),
   transitionVersion: exports_external.number().int().positive(),
@@ -53077,7 +53091,6 @@ import { existsSync as existsSync6 } from "fs";
 import { copyFile as copyFile3, lstat as lstat5, mkdir as mkdir6, open, readFile as readFile7, readdir as readdir2, rename as rename4, rm as rm4, writeFile as writeFile8 } from "fs/promises";
 import { dirname as dirname2, join as join11 } from "path";
 init_domain();
-init_storage();
 var name9 = "mediaops.publish.package";
 var description9 = "Recoverably copy an approved, verified and frozen delivery into a manual publish package. A DO-NOT-PUBLISH marker remains until approval, package state, history and audit commit atomically.";
 var inputSchema9 = {
@@ -53794,7 +53807,6 @@ async function handler9(args, principal) {
 
 // src/tools/history.ts
 init_zod();
-init_storage();
 var name10 = "mediaops.publish.history";
 var description10 = "List publish-package history records, optionally filtered by platform.";
 var inputSchema10 = {
@@ -53814,7 +53826,6 @@ init_domain();
 import { randomUUID as randomUUID13 } from "crypto";
 import { writeFile as writeFile9 } from "fs/promises";
 import { join as join12 } from "path";
-init_storage();
 var CREATOR_TYPES = [
   "opinion-commentary",
   "knowledge-explainer",
@@ -54383,7 +54394,6 @@ async function handler11(args) {
 
 // src/server.ts
 init_domain();
-init_storage();
 var server = new McpServer({ name: "mediaops", version: VERSION });
 var READ_LOCAL = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
 var READ_NETWORK = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });

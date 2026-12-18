@@ -24500,6 +24500,7 @@ __export(exports_ffmpeg, {
   resolveFfprobePath: () => resolveFfprobePath,
   resolveFfmpegPathDetailed: () => resolveFfmpegPathDetailed,
   resolveFfmpegPath: () => resolveFfmpegPath,
+  resetFfmpegCacheForTest: () => resetFfmpegCacheForTest,
   probeDurationSec: () => probeDurationSec,
   muxAudio: () => muxAudio,
   generateToneAudio: () => generateToneAudio,
@@ -24507,12 +24508,12 @@ __export(exports_ffmpeg, {
   concatVideos: () => concatVideos
 });
 import { spawn } from "child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
-import { dirname, join, resolve } from "path";
+import { accessSync, constants, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "fs";
+import { delimiter, dirname, isAbsolute, join, resolve } from "path";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 function resolveFfmpegPathDetailed() {
-  const envValue = firstEnvValue("HYPERFRAMES_FFMPEG_PATH", "CRABCODE_FFMPEG_PATH", "FFMPEG_PATH");
+  const envValue = firstEnvValue("HYPERFRAMES_FFMPEG_PATH", "CRABCODE_FFMPEG_PATH", "WROKCODE_FFMPEG_PATH", "FFMPEG_PATH");
   const cached2 = ffmpegCache;
   if (cached2 && cached2.result.probe?.ok && (envValue === cached2.envValue || envValue === cached2.result.path)) {
     return cached2.result;
@@ -24525,13 +24526,17 @@ function resolveFfmpegPath() {
   return resolveFfmpegPathDetailed().path;
 }
 function resolveFfprobePath() {
-  const envValue = firstEnvValue("HYPERFRAMES_FFPROBE_PATH", "CRABCODE_FFPROBE_PATH", "FFPROBE_PATH");
+  const envValue = firstEnvValue("HYPERFRAMES_FFPROBE_PATH", "CRABCODE_FFPROBE_PATH", "WROKCODE_FFPROBE_PATH", "FFPROBE_PATH");
   const cached2 = ffprobeCache;
   if (cached2 && envValue === cached2.envValue)
     return cached2.path;
   const path = computeFfprobePath(envValue);
   ffprobeCache = { envValue, path };
   return path;
+}
+function resetFfmpegCacheForTest() {
+  ffmpegCache = null;
+  ffprobeCache = null;
 }
 function firstEnvValue(...names) {
   for (const name52 of names) {
@@ -24541,34 +24546,72 @@ function firstEnvValue(...names) {
   }
   return "";
 }
+function isRunnableFile(filePath) {
+  try {
+    if (!statSync(filePath).isFile())
+      return false;
+    accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function findRunnableOnPath(name52) {
+  const rawPath = process.env.PATH || process.env.Path || "";
+  if (!rawPath)
+    return null;
+  const extensions = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").map((ext) => ext.trim()).filter(Boolean) : [""];
+  const seen = new Set;
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir)
+      continue;
+    for (const ext of extensions) {
+      const candidateName = ext && !name52.toLowerCase().endsWith(ext.toLowerCase()) ? `${name52}${ext}` : name52;
+      const fullPath = resolve(dir, candidateName);
+      if (seen.has(fullPath))
+        continue;
+      seen.add(fullPath);
+      if (!isRunnableFile(fullPath))
+        continue;
+      const probed = probeCandidate(fullPath);
+      if (probed)
+        return probed;
+    }
+  }
+  return null;
+}
 function computeFfmpegPath(envValue) {
-  if (envValue && existsSync(envValue)) {
-    const fromEnv = probeCandidate(envValue);
-    if (fromEnv)
-      return fromEnv;
+  if (envValue) {
+    const candidate = isAbsolute(envValue) ? envValue : resolve(envValue);
+    if (existsSync(candidate)) {
+      const fromEnv = probeCandidate(candidate);
+      if (fromEnv)
+        return fromEnv;
+    }
   }
   const fromStatic = resolvePackageBinary("ffmpeg-static");
   if (fromStatic)
     return fromStatic;
-  const fromPath = probeCandidate("ffmpeg");
+  const fromPath = findRunnableOnPath("ffmpeg");
   if (fromPath)
     return fromPath;
   return { path: "ffmpeg", probe: null };
 }
 function computeFfprobePath(envValue) {
-  if (envValue && existsSync(envValue) && canRunBinary(envValue))
-    return envValue;
-  const fromStatic = resolvePackageBinary("ffprobe-static");
-  if (fromStatic)
-    return fromStatic.path;
+  if (envValue) {
+    const candidate = isAbsolute(envValue) ? envValue : resolve(envValue);
+    if (existsSync(candidate) && canRunBinary(candidate))
+      return candidate;
+  }
   const ffmpeg = resolveFfmpegPath();
-  if (ffmpeg !== "ffmpeg" && existsSync(ffmpeg)) {
+  if (isAbsolute(ffmpeg) && existsSync(ffmpeg)) {
     const sibling = ffmpeg.replace(/ffmpeg(\.exe)?$/i, "ffprobe$1");
     if (sibling !== ffmpeg && existsSync(sibling) && canRunBinary(sibling))
       return sibling;
   }
-  if (canRunBinary("ffprobe"))
-    return "ffprobe";
+  const fromPath = findRunnableOnPath("ffprobe");
+  if (fromPath)
+    return fromPath.path;
   return "";
 }
 function resolvePackageBinary(pkg) {
@@ -24862,13 +24905,72 @@ var ffmpegCache = null, ffprobeCache = null;
 var init_ffmpeg = () => {};
 
 // node_modules/@crabcode/multi-segment/src/producerClient.ts
-import { createWriteStream, mkdirSync as mkdirSync2, openSync, rmSync as rmSync2 } from "fs";
+import { lookup } from "dns/promises";
+import { createWriteStream, mkdirSync as mkdirSync2, openSync, rmSync as rmSync2, statSync as statSync2 } from "fs";
+import { request as httpRequest } from "http";
+import { request as httpsRequest } from "https";
+import { BlockList, isIP } from "net";
 import { dirname as dirname2, join as join2 } from "path";
+import { Transform } from "stream";
 import { pipeline } from "stream/promises";
-import { Readable, Transform } from "stream";
+function setProducerDnsResolverForTest(resolver) {
+  dnsResolverOverride = resolver;
+}
+function normalizedHostname(url2) {
+  return url2.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/g, "");
+}
+function unwrapIpv4MappedIp(raw) {
+  const lower = raw.toLowerCase().replace(/^\[|\]$/g, "");
+  const dotted = lower.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (dotted && isIP(dotted[1]) === 4)
+    return dotted[1];
+  const hex = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hex) {
+    const hi = Number.parseInt(hex[1], 16);
+    const lo = Number.parseInt(hex[2], 16);
+    return `${hi >> 8 & 255}.${hi & 255}.${lo >> 8 & 255}.${lo & 255}`;
+  }
+  return lower;
+}
+function classifyProducerIp(rawIp) {
+  const unwrapped = unwrapIpv4MappedIp(rawIp);
+  const family = isIP(unwrapped);
+  if (family === 4) {
+    if (permanentlyForbiddenV4.check(unwrapped, "ipv4"))
+      return "forbidden";
+    if (loopbackV4.check(unwrapped, "ipv4"))
+      return "loopback";
+    if (privateV4.check(unwrapped, "ipv4"))
+      return "private";
+    return "public";
+  }
+  if (family === 6) {
+    if (unwrapped === "::1")
+      return "loopback";
+    if (permanentlyForbiddenV6.check(unwrapped, "ipv6"))
+      return "forbidden";
+    if (privateV6.check(unwrapped, "ipv6"))
+      return "private";
+    if (globalV6.check(unwrapped, "ipv6"))
+      return "public";
+    return "forbidden";
+  }
+  return "forbidden";
+}
+function allowPrivateProducer() {
+  return process.env.CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER === "1" || process.env.WROKCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER === "1";
+}
+function isLoopbackHost(hostname2) {
+  if (hostname2 === "localhost")
+    return true;
+  return isIP(hostname2) !== 0 && classifyProducerIp(hostname2) === "loopback";
+}
 function validateProducerBaseUrl(input) {
   const url2 = new URL(input);
-  const loopback = url2.hostname === "localhost" || url2.hostname === "127.0.0.1" || url2.hostname === "[::1]";
+  const hostname2 = normalizedHostname(url2);
+  if (!hostname2)
+    throw new Error("producer URL must contain a hostname");
+  const loopback = isLoopbackHost(hostname2);
   if (url2.protocol !== "https:" && !(url2.protocol === "http:" && loopback)) {
     throw new Error("remote producer must use https; http is allowed only for loopback");
   }
@@ -24876,7 +24978,180 @@ function validateProducerBaseUrl(input) {
     throw new Error("producer URL must not contain credentials");
   if (url2.search || url2.hash)
     throw new Error("producer URL must not contain query or fragment data");
+  if (isIP(hostname2) !== 0) {
+    const ipClass = classifyProducerIp(hostname2);
+    if (ipClass === "forbidden") {
+      throw new Error(`producer address ${hostname2} is in a permanently forbidden IP range`);
+    }
+    if (ipClass === "private" && !allowPrivateProducer()) {
+      throw new Error(`private/CGNAT producer address ${hostname2} requires CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER=1`);
+    }
+  }
   return url2.href.replace(/\/$/, "");
+}
+async function resolvePinnedProducerTarget(rawUrl) {
+  const url2 = new URL(rawUrl);
+  const hostname2 = normalizedHostname(url2);
+  if (!hostname2)
+    throw new Error("producer URL must contain a hostname");
+  const loopbackHost = isLoopbackHost(hostname2);
+  if (url2.protocol !== "https:" && !(url2.protocol === "http:" && loopbackHost)) {
+    throw new Error("remote producer must use https; http is allowed only for loopback");
+  }
+  if (url2.username || url2.password)
+    throw new Error("producer URL must not contain credentials");
+  const allowPrivate = allowPrivateProducer();
+  if (isIP(hostname2) !== 0) {
+    const unwrapped = unwrapIpv4MappedIp(hostname2);
+    const ipClass = classifyProducerIp(unwrapped);
+    if (ipClass === "forbidden") {
+      throw new Error(`producer address ${hostname2} is in a permanently forbidden IP range`);
+    }
+    if (ipClass === "private" && !allowPrivate) {
+      throw new Error(`private/CGNAT producer address ${hostname2} requires CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER=1`);
+    }
+    const family = isIP(unwrapped);
+    return { url: url2, hostname: hostname2, address: unwrapped, family };
+  }
+  const resolved = dnsResolverOverride ? await dnsResolverOverride(hostname2) : await lookup(hostname2, { all: true, verbatim: true });
+  if (!resolved.length) {
+    throw new Error(`producer hostname ${hostname2} did not resolve to any IP address`);
+  }
+  const vetted = [];
+  for (const record2 of resolved) {
+    const unwrapped = unwrapIpv4MappedIp(record2.address);
+    const ipClass = classifyProducerIp(unwrapped);
+    if (ipClass === "forbidden") {
+      throw new Error(`producer hostname ${hostname2} resolved to forbidden IP ${record2.address}`);
+    }
+    if (ipClass === "loopback" && hostname2 !== "localhost") {
+      throw new Error(`non-loopback producer hostname ${hostname2} resolved to loopback IP ${record2.address}`);
+    }
+    if (ipClass === "private" && !allowPrivate) {
+      throw new Error(`producer hostname ${hostname2} resolved to private/CGNAT IP ${record2.address}; set CRABCODE_HTML_VIDEO_ALLOW_PRIVATE_PRODUCER=1 to opt in`);
+    }
+    const family = isIP(unwrapped);
+    if (family === 4 || family === 6)
+      vetted.push({ address: unwrapped, family });
+  }
+  vetted.sort((a, b) => a.family - b.family || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
+  const selected = vetted[0];
+  if (!selected)
+    throw new Error(`producer hostname ${hostname2} yielded no usable IPv4/IPv6 address`);
+  return { url: url2, hostname: hostname2, address: selected.address, family: selected.family };
+}
+function pinnedRequest(args) {
+  return new Promise((resolveResponse, rejectResponse) => {
+    if (args.signal?.aborted) {
+      rejectResponse(args.signal.reason ?? new Error("request aborted"));
+      return;
+    }
+    const isHttps = args.target.url.protocol === "https:";
+    const port = args.target.url.port ? Number(args.target.url.port) : isHttps ? 443 : 80;
+    const headers = {
+      ...args.headers ?? {},
+      host: args.target.url.host
+    };
+    if (args.body !== undefined) {
+      headers["content-length"] = String(Buffer.byteLength(args.body, "utf8"));
+    }
+    const reqOptions = {
+      protocol: args.target.url.protocol,
+      hostname: args.target.address,
+      family: args.target.family,
+      port,
+      path: `${args.target.url.pathname}${args.target.url.search}`,
+      method: args.method,
+      headers,
+      ...isHttps && isIP(args.target.hostname) === 0 ? { servername: args.target.hostname } : {}
+    };
+    const req = isHttps ? httpsRequest(reqOptions) : httpRequest(reqOptions);
+    let settled = false;
+    const onAbort = () => {
+      const reason = args.signal?.reason instanceof Error ? args.signal.reason : new Error("request aborted");
+      req.destroy(reason);
+      finishReject(reason);
+    };
+    const cleanup = () => {
+      args.signal?.removeEventListener("abort", onAbort);
+    };
+    const finishResolve = (res) => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      resolveResponse(res);
+    };
+    const finishReject = (err) => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      rejectResponse(err);
+    };
+    args.signal?.addEventListener("abort", onAbort, { once: true });
+    req.once("error", finishReject);
+    req.once("response", (res) => {
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        res.resume();
+        finishReject(new Error(`producer redirects are not allowed (HTTP ${status})`));
+        return;
+      }
+      finishResolve(res);
+    });
+    if (args.body !== undefined)
+      req.write(args.body, "utf8");
+    req.end();
+  });
+}
+function readBoundedIncomingText(response, maxBytes, signal) {
+  return new Promise((resolveText, rejectText) => {
+    if (signal?.aborted) {
+      response.destroy();
+      rejectText(signal.reason ?? new Error("request aborted"));
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const onAbort = () => {
+      const err = signal?.reason instanceof Error ? signal.reason : new Error("request aborted");
+      response.destroy(err);
+      finishReject(err);
+    };
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const finishResolve = (text) => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      resolveText(text);
+    };
+    const finishReject = (err) => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      rejectText(err);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    response.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        const err = new Error(`producer response exceeds ${maxBytes} bytes`);
+        response.destroy(err);
+        finishReject(err);
+        return;
+      }
+      chunks.push(buf);
+    });
+    response.once("error", finishReject);
+    response.once("end", () => finishResolve(Buffer.concat(chunks).toString("utf8")));
+  });
 }
 async function renderViaProducerHttp(opts) {
   const base = validateProducerBaseUrl(opts.baseUrl);
@@ -24887,8 +25162,9 @@ async function renderViaProducerHttp(opts) {
     abortFromCaller();
   else
     opts.signal?.addEventListener("abort", abortFromCaller, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(new Error(`producer request timed out after ${timeoutMs}ms`)), timeoutMs);
   try {
+    const renderTarget = await resolvePinnedProducerTarget(`${base}/render`);
     const body = {
       html: opts.html,
       id: opts.id,
@@ -24900,21 +25176,22 @@ async function renderViaProducerHttp(opts) {
       body.fps = opts.fps;
     if (opts.outputName)
       body.outputName = opts.outputName;
-    const res = await fetch(`${base}/render`, {
+    const res = await pinnedRequest({
+      target: renderTarget,
       method: "POST",
       headers: {
         "content-type": "application/json",
         ...opts.headers ?? {}
       },
       body: JSON.stringify(body),
-      signal: controller.signal,
-      redirect: "error"
+      signal: controller.signal
     });
-    if (!res.ok) {
-      const text = await readBoundedText(res, 64 * 1024).catch(() => "");
-      throw new Error(`producer /render failed HTTP ${res.status}: ${redactSecrets(text, opts.headers).slice(0, 500)}`);
+    const status = res.statusCode ?? 0;
+    if (status < 200 || status >= 300) {
+      const text = await readBoundedIncomingText(res, 64 * 1024, controller.signal).catch(() => "");
+      throw new Error(`producer /render failed HTTP ${status}: ${redactSecrets(text, opts.headers).slice(0, 500)}`);
     }
-    const json2 = JSON.parse(await readBoundedText(res, MAX_RESPONSE_BYTES));
+    const json2 = JSON.parse(await readBoundedIncomingText(res, MAX_RESPONSE_BYTES, controller.signal));
     if (json2.error)
       throw new Error(`producer error: ${json2.error}`);
     mkdirSync2(dirname2(opts.outputPath), { recursive: true });
@@ -24926,12 +25203,17 @@ async function renderViaProducerHttp(opts) {
       const url2 = new URL(raw, base + "/");
       if (url2.origin !== new URL(base).origin)
         throw new Error("producer returned a cross-origin download URL");
-      await downloadToFile(url2.href, opts.outputPath, opts.headers, controller.signal);
+      const downloadTarget = {
+        url: url2,
+        hostname: renderTarget.hostname,
+        address: renderTarget.address,
+        family: renderTarget.family
+      };
+      await downloadToFile(downloadTarget, opts.outputPath, opts.headers, controller.signal);
     } else {
       throw new Error("producer response missing a same-origin download token or URL");
     }
-    const { statSync } = await import("fs");
-    const st = statSync(opts.outputPath);
+    const st = statSync2(opts.outputPath);
     return {
       outputPath: opts.outputPath,
       durationSec: json2.durationSec ?? json2.duration,
@@ -24943,13 +25225,16 @@ async function renderViaProducerHttp(opts) {
     opts.signal?.removeEventListener("abort", abortFromCaller);
   }
 }
-async function downloadToFile(url2, dest, headers, signal) {
-  const res = await fetch(url2, { headers, redirect: "error", signal });
-  if (!res.ok || !res.body) {
-    throw new Error(`download failed HTTP ${res.status} for ${url2}`);
+async function downloadToFile(target, dest, headers, signal) {
+  const res = await pinnedRequest({ target, method: "GET", headers, signal });
+  const status = res.statusCode ?? 0;
+  if (status < 200 || status >= 300) {
+    res.resume();
+    throw new Error(`download failed HTTP ${status} for ${target.url.href}`);
   }
-  const declared = Number(res.headers.get("content-length") || 0);
+  const declared = Number(res.headers["content-length"] || 0);
   if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+    res.destroy();
     throw new Error(`download exceeds ${MAX_DOWNLOAD_BYTES} byte limit`);
   }
   mkdirSync2(dirname2(dest), { recursive: true });
@@ -24964,36 +25249,67 @@ async function downloadToFile(url2, dest, headers, signal) {
     }
   });
   const fd = openSync(dest, "wx", 384);
+  const onAbort = () => {
+    const err = signal?.reason instanceof Error ? signal.reason : new Error("download aborted");
+    res.destroy(err);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    await pipeline(Readable.fromWeb(res.body), limiter, createWriteStream(dest, { fd, autoClose: true }));
+    await pipeline(res, limiter, createWriteStream(dest, { fd, autoClose: true }));
   } catch (error40) {
     rmSync2(dest, { force: true });
     throw error40;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 async function probeProducer(baseUrl, timeoutMs = 5000, headers) {
   const controller = new AbortController;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(new Error(`producer probe timed out after ${timeoutMs}ms`)), timeoutMs);
   try {
     const base = validateProducerBaseUrl(baseUrl);
-    const healthResponse = await fetch(`${base}/health`, { signal: controller.signal, redirect: "error" });
-    const health = JSON.parse(await readBoundedText(healthResponse, 65536));
+    const healthTarget = await resolvePinnedProducerTarget(`${base}/health`);
+    const healthResponse = await pinnedRequest({
+      target: healthTarget,
+      method: "GET",
+      signal: controller.signal
+    });
+    const healthStatus = healthResponse.statusCode ?? 0;
+    const health = JSON.parse(await readBoundedIncomingText(healthResponse, 64 * 1024, controller.signal));
     const service = typeof health.service === "string" ? health.service : null;
     const version2 = typeof health.version === "string" ? health.version : null;
     const authRequired = typeof health.authRequired === "boolean" ? health.authRequired : null;
-    const healthOk = healthResponse.ok && service === "crabcode-html-video-worker" && Boolean(version2) && authRequired !== null;
-    const readyResponse = await fetch(`${base}/ready`, { signal: controller.signal, redirect: "error" });
-    const ready = JSON.parse(await readBoundedText(readyResponse, 65536));
-    const readyOk = readyResponse.ok && ready.ok === true;
+    const healthOk = healthStatus >= 200 && healthStatus < 300 && service === "crabcode-html-video-worker" && Boolean(version2) && authRequired !== null;
+    const readyTarget = {
+      url: new URL(`${base}/ready`),
+      hostname: healthTarget.hostname,
+      address: healthTarget.address,
+      family: healthTarget.family
+    };
+    const readyResponse = await pinnedRequest({
+      target: readyTarget,
+      method: "GET",
+      signal: controller.signal
+    });
+    const readyStatus = readyResponse.statusCode ?? 0;
+    const ready = JSON.parse(await readBoundedIncomingText(readyResponse, 64 * 1024, controller.signal));
+    const readyOk = readyStatus >= 200 && readyStatus < 300 && ready.ok === true;
     let authVerified = null;
     if (authRequired) {
-      const authResponse = await fetch(`${base}/outputs/__crabcode_auth_probe__.mp4`, {
+      const authTarget = {
+        url: new URL(`${base}/outputs/__crabcode_auth_probe__.mp4`),
+        hostname: healthTarget.hostname,
+        address: healthTarget.address,
+        family: healthTarget.family
+      };
+      const authResponse = await pinnedRequest({
+        target: authTarget,
+        method: "GET",
         headers,
-        signal: controller.signal,
-        redirect: "error"
+        signal: controller.signal
       });
-      const authStatus = authResponse.status;
-      const bodyDrained = await readBoundedText(authResponse, 16384).then(() => true).catch(() => false);
+      const authStatus = authResponse.statusCode ?? 0;
+      const bodyDrained = await readBoundedIncomingText(authResponse, 16 * 1024, controller.signal).then(() => true).catch(() => false);
       authVerified = authStatus === 404 && bodyDrained;
     }
     return {
@@ -25002,8 +25318,8 @@ async function probeProducer(baseUrl, timeoutMs = 5000, headers) {
       authVerified,
       service,
       version: version2,
-      healthStatus: healthResponse.status,
-      readyStatus: readyResponse.status
+      healthStatus,
+      readyStatus
     };
   } catch {
     return {
@@ -25022,31 +25338,6 @@ async function probeProducer(baseUrl, timeoutMs = 5000, headers) {
 async function producerHealth(baseUrl, timeoutMs = 5000, headers) {
   return (await probeProducer(baseUrl, timeoutMs, headers)).ok;
 }
-async function readBoundedText(response, maxBytes) {
-  if (!response.body)
-    return "";
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder;
-  let total = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done)
-        break;
-      total += value.byteLength;
-      if (total > maxBytes)
-        throw new Error(`producer response exceeds ${maxBytes} bytes`);
-      text += decoder.decode(value, { stream: true });
-    }
-    return text + decoder.decode();
-  } catch (error40) {
-    await reader.cancel().catch(() => {});
-    throw error40;
-  } finally {
-    reader.releaseLock();
-  }
-}
 function redactSecrets(text, headers) {
   let redacted = text.replace(/(authorization|x-render-token)\s*[:=]\s*[^\s"']+/gi, "$1=<redacted>");
   for (const value of Object.values(headers || {})) {
@@ -25056,10 +25347,53 @@ function redactSecrets(text, headers) {
   }
   return redacted;
 }
-var MAX_DOWNLOAD_BYTES, MAX_RESPONSE_BYTES;
+var MAX_DOWNLOAD_BYTES, MAX_RESPONSE_BYTES, dnsResolverOverride = null, permanentlyForbiddenV4, loopbackV4, privateV4, globalV6, privateV6, permanentlyForbiddenV6;
 var init_producerClient = __esm(() => {
   MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
   MAX_RESPONSE_BYTES = 1024 * 1024;
+  permanentlyForbiddenV4 = new BlockList;
+  for (const [base, prefix] of [
+    ["0.0.0.0", 8],
+    ["169.254.0.0", 16],
+    ["192.0.0.0", 24],
+    ["192.0.2.0", 24],
+    ["198.18.0.0", 15],
+    ["198.51.100.0", 24],
+    ["203.0.113.0", 24],
+    ["224.0.0.0", 4],
+    ["240.0.0.0", 4]
+  ]) {
+    permanentlyForbiddenV4.addSubnet(base, prefix, "ipv4");
+  }
+  loopbackV4 = new BlockList;
+  loopbackV4.addSubnet("127.0.0.0", 8, "ipv4");
+  privateV4 = new BlockList;
+  for (const [base, prefix] of [
+    ["10.0.0.0", 8],
+    ["100.64.0.0", 10],
+    ["172.16.0.0", 12],
+    ["192.168.0.0", 16]
+  ]) {
+    privateV4.addSubnet(base, prefix, "ipv4");
+  }
+  globalV6 = new BlockList;
+  globalV6.addSubnet("2000::", 3, "ipv6");
+  privateV6 = new BlockList;
+  privateV6.addSubnet("fc00::", 7, "ipv6");
+  permanentlyForbiddenV6 = new BlockList;
+  for (const [base, prefix] of [
+    ["::", 128],
+    ["fe80::", 10],
+    ["ff00::", 8],
+    ["2001::", 23],
+    ["2001:db8::", 32],
+    ["2002::", 16],
+    ["3fff::", 20],
+    ["64:ff9b::", 96],
+    ["100::", 64]
+  ]) {
+    permanentlyForbiddenV6.addSubnet(base, prefix, "ipv6");
+  }
 });
 
 // node_modules/esbuild/lib/main.js
@@ -29289,7 +29623,7 @@ var require_util2 = __commonJS((exports) => {
       }
       path = url2.path;
     }
-    var isAbsolute = exports.isAbsolute(path);
+    var isAbsolute2 = exports.isAbsolute(path);
     var parts = [];
     var start = 0;
     var i = 0;
@@ -29324,7 +29658,7 @@ var require_util2 = __commonJS((exports) => {
     }
     path = parts.join("/");
     if (path === "") {
-      path = isAbsolute ? "/" : ".";
+      path = isAbsolute2 ? "/" : ".";
     }
     if (url2) {
       url2.path = path;
@@ -31091,7 +31425,7 @@ var require_previous_map = __commonJS((exports, module) => {
 // node_modules/postcss/lib/input.js
 var require_input = __commonJS((exports, module) => {
   var { nanoid: nanoid3 } = require_non_secure();
-  var { isAbsolute, resolve: resolve2 } = __require("path");
+  var { isAbsolute: isAbsolute2, resolve: resolve2 } = __require("path");
   var { SourceMapConsumer, SourceMapGenerator } = require_source_map();
   var { fileURLToPath, pathToFileURL } = __require("url");
   var CssSyntaxError = require_css_syntax_error();
@@ -31099,7 +31433,7 @@ var require_input = __commonJS((exports, module) => {
   var terminalHighlight = require_terminal_highlight();
   var lineToIndexCache = Symbol("lineToIndexCache");
   var sourceMapAvailable = Boolean(SourceMapConsumer && SourceMapGenerator);
-  var pathAvailable = Boolean(resolve2 && isAbsolute);
+  var pathAvailable = Boolean(resolve2 && isAbsolute2);
   function getLineToIndex(input) {
     if (input[lineToIndexCache])
       return input[lineToIndexCache];
@@ -31134,7 +31468,7 @@ var require_input = __commonJS((exports, module) => {
       if (opts.document)
         this.document = opts.document.toString();
       if (opts.from) {
-        if (!pathAvailable || /^\w+:\/\//.test(opts.from) || isAbsolute(opts.from)) {
+        if (!pathAvailable || /^\w+:\/\//.test(opts.from) || isAbsolute2(opts.from)) {
           this.file = opts.from;
         } else {
           this.file = resolve2(opts.from);
@@ -31263,7 +31597,7 @@ var require_input = __commonJS((exports, module) => {
         });
       }
       let fromUrl;
-      if (isAbsolute(from.source)) {
+      if (isAbsolute2(from.source)) {
         fromUrl = pathToFileURL(from.source);
       } else {
         fromUrl = new URL(from.source, this.map.consumer().sourceRoot || pathToFileURL(this.map.mapFile));
@@ -66083,15 +66417,15 @@ var init_HTTPRequest3 = __esm(() => {
     }
     #initialize() {
       this.#request.on("redirect", (request) => {
-        const httpRequest = _a9.from(request, this.#frame, this.interception.enabled, this);
+        const httpRequest2 = _a9.from(request, this.#frame, this.interception.enabled, this);
         this.#redirectChain.push(this);
         request.once("success", () => {
-          this.#frame.page().trustedEmitter.emit("requestfinished", httpRequest);
+          this.#frame.page().trustedEmitter.emit("requestfinished", httpRequest2);
         });
         request.once("error", () => {
-          this.#frame.page().trustedEmitter.emit("requestfailed", httpRequest);
+          this.#frame.page().trustedEmitter.emit("requestfailed", httpRequest2);
         });
-        httpRequest.finalizeInterceptions();
+        httpRequest2.finalizeInterceptions();
       });
       this.#request.once("response", (data) => {
         this.#response = BidiHTTPResponse.from(data, this, this.#frame.page().browser().cdpSupported);
@@ -67017,14 +67351,14 @@ var init_Frame3 = __esm(() => {
           this.page().trustedEmitter.emit("framedetached", this);
         });
         this.browsingContext.on("request", (request) => {
-          const httpRequest = BidiHTTPRequest.from(request, this, this.page().isNetworkInterceptionEnabled);
+          const httpRequest2 = BidiHTTPRequest.from(request, this, this.page().isNetworkInterceptionEnabled);
           request.once("success", () => {
-            this.page().trustedEmitter.emit("requestfinished", httpRequest);
+            this.page().trustedEmitter.emit("requestfinished", httpRequest2);
           });
           request.once("error", () => {
-            this.page().trustedEmitter.emit("requestfailed", httpRequest);
+            this.page().trustedEmitter.emit("requestfailed", httpRequest2);
           });
-          httpRequest.finalizeInterceptions();
+          httpRequest2.finalizeInterceptions();
         });
         this.browsingContext.on("navigation", (navigation) => {
           navigation.once("fragment", () => {
@@ -67216,8 +67550,8 @@ var init_Frame3 = __esm(() => {
             return null;
           }
           const lastRequest = request.lastRedirect ?? request;
-          const httpRequest = requests.get(lastRequest);
-          return httpRequest.response();
+          const httpRequest2 = requests.get(lastRequest);
+          return httpRequest2.response();
         }), raceWith(timeout(ms), fromAbortSignal(signal), this.#detached$().pipe(map2(() => {
           throw new TargetCloseError("Frame detached.");
         })))));
@@ -70379,7 +70713,7 @@ import * as https from "https";
 import { URL as URL2, urlToHttpOptions } from "url";
 async function headHttpRequest(url2) {
   return await new Promise((resolve2) => {
-    httpRequest(url2, "HEAD", (response) => {
+    httpRequest2(url2, "HEAD", (response) => {
       response.resume();
       resolve2(response.statusCode === 200);
     }, false).then((request3) => {
@@ -70391,7 +70725,7 @@ async function headHttpRequest(url2) {
     });
   });
 }
-async function httpRequest(url2, method, response, keepAlive = true) {
+async function httpRequest2(url2, method, response, keepAlive = true) {
   let agent;
   try {
     const { ProxyAgent } = await import("proxy-agent");
@@ -70409,7 +70743,7 @@ async function httpRequest(url2, method, response, keepAlive = true) {
   };
   const requestCallback = (res) => {
     if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-      httpRequest(new URL2(res.headers.location), method, response);
+      httpRequest2(new URL2(res.headers.location), method, response);
       res.resume();
     } else {
       response(res);
@@ -70444,7 +70778,7 @@ function downloadFile(url2, destinationPath, progressCallback, expectedHash) {
     let totalBytes = 0;
     const verifier = expectedHash ? new HashVerifier : null;
     try {
-      const request3 = await httpRequest(url2, "GET", (response) => {
+      const request3 = await httpRequest2(url2, "GET", (response) => {
         if (response.statusCode !== 200) {
           const error40 = new Error(`Download failed: server returned code ${response.statusCode}. URL: ${url2}`);
           response.resume();
@@ -70495,7 +70829,7 @@ async function getJSON(url2) {
 function getText4(url2) {
   return new Promise(async (resolve2, reject) => {
     try {
-      const request3 = await httpRequest(url2, "GET", (response) => {
+      const request3 = await httpRequest2(url2, "GET", (response) => {
         let data = "";
         if (response.statusCode && response.statusCode >= 400) {
           return reject(new Error(`Got status code ${response.statusCode}`));
@@ -71614,7 +71948,7 @@ var init_Cache = __esm(() => {
 // node_modules/@puppeteer/browsers/lib/launch.js
 import childProcess from "child_process";
 import { EventEmitter as EventEmitter3 } from "events";
-import { accessSync } from "fs";
+import { accessSync as accessSync2 } from "fs";
 import os4 from "os";
 import readline from "readline";
 function computeExecutablePath(options) {
@@ -71635,7 +71969,7 @@ function computeSystemExecutablePath(options) {
   const paths = resolveSystemExecutablePaths2(options.browser, options.platform, options.channel);
   for (const path8 of paths) {
     try {
-      accessSync(path8);
+      accessSync2(path8);
       return path8;
     } catch {}
   }
@@ -72053,10 +72387,10 @@ function transformHeader(header, options) {
       return null;
     h.name = h.type === "directory" && !newName.endsWith("/") ? `${newName}/` : newName;
     if (h.linkname) {
-      const isAbsolute = h.linkname.startsWith("/");
-      if (isAbsolute || h.type === "link") {
+      const isAbsolute2 = h.linkname.startsWith("/");
+      if (isAbsolute2 || h.type === "link") {
         const stripped = stripPath(h.linkname, strip);
-        h.linkname = isAbsolute ? `/${stripped}` || "/" : stripped;
+        h.linkname = isAbsolute2 ? `/${stripped}` || "/" : stripped;
       }
     }
   }
@@ -72714,7 +73048,7 @@ __export(exports_fs, {
 import * as fs$1 from "fs/promises";
 import { cpus } from "os";
 import * as path8 from "path";
-import { Readable as Readable2, Writable } from "stream";
+import { Readable, Writable } from "stream";
 import * as fs4 from "fs";
 function validateBounds(targetPath, destDir, errorMessage) {
   const target = normalizeUnicode(path8.resolve(targetPath));
@@ -72736,7 +73070,7 @@ function normalizeName(name52) {
   return relative;
 }
 function packTar(sources, options = {}) {
-  const stream = new Readable2({ read() {} });
+  const stream = new Readable({ read() {} });
   (async () => {
     const packer = createTarPacker((chunk) => stream.push(Buffer.from(chunk)), stream.destroy.bind(stream), () => stream.push(null));
     const { dereference = false, filter: filter4, map: map3, baseDir, concurrency = cpus().length || 8 } = options;
@@ -72778,7 +73112,7 @@ function packTar(sources, options = {}) {
           if (result.body instanceof Uint8Array) {
             if (result.body.length > 0)
               packer.write(result.body);
-          } else if (result.body instanceof Readable2 || result.body instanceof ReadableStream)
+          } else if (result.body instanceof Readable || result.body instanceof ReadableStream)
             try {
               for await (const chunk of result.body) {
                 if (stream.destroyed)
@@ -73535,7 +73869,7 @@ var init_fs = __esm(() => {
 
 // node_modules/@puppeteer/browsers/lib/fileUtil.js
 import { spawnSync, spawn as spawn2, execFile } from "child_process";
-import { constants as constants2, createReadStream, createWriteStream as createWriteStream3 } from "fs";
+import { constants as constants3, createReadStream, createWriteStream as createWriteStream3 } from "fs";
 import { mkdir as mkdir2, readdir as readdir2, symlink as symlink2 } from "fs/promises";
 import * as path9 from "path";
 import { Stream, Writable as Writable2 } from "stream";
@@ -73732,7 +74066,7 @@ function isInsideDirectory(directory, candidate) {
   return resolvedCandidate === resolvedDirectory || resolvedCandidate.startsWith(resolvedDirectory + path9.sep);
 }
 async function extractZipEntry(zipFile, entry, folderPath) {
-  const { S_IFMT, S_IFDIR, S_IFLNK } = constants2;
+  const { S_IFMT, S_IFDIR, S_IFLNK } = constants3;
   const unixMode = entry.externalFileAttributes >>> 16;
   const isDirectory = (unixMode & S_IFMT) === S_IFDIR || entry.fileName.endsWith("/") || entry.versionMadeBy >> 8 === 0 && entry.externalFileAttributes === 16;
   const isSymlink = (unixMode & S_IFMT) === S_IFLNK;
@@ -74950,10 +75284,10 @@ var init_cliui = __esm(() => {
 
 // node_modules/escalade/sync/index.mjs
 import { dirname as dirname5, resolve as resolve4 } from "path";
-import { readdirSync, statSync } from "fs";
+import { readdirSync, statSync as statSync3 } from "fs";
 function sync_default(start, callback) {
   let dir = resolve4(".", start);
-  let tmp, stats = statSync(dir);
+  let tmp, stats = statSync3(dir);
   if (!stats.isDirectory()) {
     dir = dirname5(dir);
   }
@@ -75973,7 +76307,7 @@ function getProcessArgvBin() {
 }
 
 // node_modules/y18n/build/lib/platform-shims/node.js
-import { readFileSync as readFileSync3, statSync as statSync2, writeFile } from "fs";
+import { readFileSync as readFileSync3, statSync as statSync4, writeFile } from "fs";
 import { format as format2 } from "util";
 import { resolve as resolve6 } from "path";
 var node_default;
@@ -75987,7 +76321,7 @@ var init_node6 = __esm(() => {
     resolve: resolve6,
     exists: (file2) => {
       try {
-        return statSync2(file2).isFile();
+        return statSync4(file2).isFile();
       } catch (err) {
         return false;
       }
@@ -81954,13 +82288,13 @@ import os32 from "os";
 import path72 from "path";
 import childProcess2 from "child_process";
 import { EventEmitter as EventEmitter32 } from "events";
-import { accessSync as accessSync2 } from "fs";
+import { accessSync as accessSync3 } from "fs";
 import os42 from "os";
 import readline3 from "readline";
 import * as fs$12 from "fs/promises";
 import { cpus as cpus2 } from "os";
 import * as path82 from "path";
-import { Readable as Readable3, Writable as Writable3 } from "stream";
+import { Readable as Readable2, Writable as Writable3 } from "stream";
 import * as fs42 from "fs";
 import { spawnSync as spawnSync4, spawn as spawn5, execFile as execFile2 } from "child_process";
 import { constants as constants22, createReadStream as createReadStream2, createWriteStream as createWriteStream22 } from "fs";
@@ -81976,7 +82310,7 @@ import { mkdir as mkdir32, unlink as unlink3 } from "fs/promises";
 import os52 from "os";
 import path102 from "path";
 import { dirname as dirname42, resolve as resolve42 } from "path";
-import { readdirSync as readdirSync3, statSync as statSync3 } from "fs";
+import { readdirSync as readdirSync3, statSync as statSync5 } from "fs";
 import { format as format3 } from "util";
 import { normalize as normalize2, resolve as resolve52 } from "path";
 import { readFileSync as readFileSync32 } from "fs";
@@ -82020,7 +82354,7 @@ import { existsSync as existsSync42, mkdirSync as mkdirSync3, writeFileSync as w
 import { join as join82 } from "path";
 import { execFileSync } from "child_process";
 import { accessSync as accessSync22, constants as constants32, existsSync as existsSync5 } from "fs";
-import { delimiter, join as join92, resolve as resolve82 } from "path";
+import { delimiter as delimiter2, join as join92, resolve as resolve82 } from "path";
 import { spawn as spawn42 } from "child_process";
 import { spawn as spawn52 } from "child_process";
 import { spawn as spawn6 } from "child_process";
@@ -82031,7 +82365,7 @@ import { copyFileSync, existsSync as existsSync6, mkdirSync as mkdirSync22, read
 import { join as join10, dirname as dirname72, extname as extname3 } from "path";
 import { spawn as spawn8 } from "child_process";
 import { once } from "events";
-import { existsSync as existsSync7, mkdirSync as mkdirSync32, statSync as statSync4 } from "fs";
+import { existsSync as existsSync7, mkdirSync as mkdirSync32, statSync as statSync42 } from "fs";
 import { dirname as dirname82 } from "path";
 import { createWriteStream as createWriteStream32, existsSync as existsSync8, mkdirSync as mkdirSync4 } from "fs";
 import { createHash as createHash22 } from "crypto";
@@ -82046,7 +82380,7 @@ import {
   readdirSync as readdirSync5,
   renameSync,
   rmSync as rmSync3,
-  statSync as statSync5,
+  statSync as statSync52,
   utimesSync,
   writeFileSync as writeFileSync3
 } from "fs";
@@ -82066,7 +82400,7 @@ import { join as join15 } from "path";
 import { createServer as createServerHTTP } from "http";
 import { Http2ServerRequest as Http2ServerRequest2, constants as h2constants } from "http2";
 import { Http2ServerRequest } from "http2";
-import { Readable as Readable32 } from "stream";
+import { Readable as Readable3 } from "stream";
 import crypto from "crypto";
 import { readFileSync as readFileSync8, existsSync as existsSync13, statSync as statSync6 } from "fs";
 import { join as join16, extname as extname5 } from "path";
@@ -82106,7 +82440,7 @@ import {
   symlinkSync,
   writeFileSync as writeFileSync6
 } from "fs";
-import { basename as basename4, dirname as dirname11, isAbsolute as isAbsolute5, join as join20, relative as relative22, resolve as resolve12 } from "path";
+import { basename as basename4, dirname as dirname11, isAbsolute as isAbsolute52, join as join20, relative as relative22, resolve as resolve12 } from "path";
 import {
   basename as basename32,
   join as join19,
@@ -82158,7 +82492,7 @@ import { existsSync as existsSync24, mkdirSync as mkdirSync14 } from "fs";
 import { join as join36 } from "path";
 import {
   closeSync as closeSync3,
-  constants as constants4,
+  constants as constants42,
   fstatSync,
   mkdirSync as mkdirSync13,
   mkdtempSync as mkdtempSync2,
@@ -90027,7 +90361,7 @@ function verifyChromeReleaseChannel2(value) {
 }
 async function headHttpRequest2(url3) {
   return await new Promise((resolve20) => {
-    httpRequest2(url3, "HEAD", (response) => {
+    httpRequest3(url3, "HEAD", (response) => {
       response.resume();
       resolve20(response.statusCode === 200);
     }, false).then((request32) => {
@@ -90039,7 +90373,7 @@ async function headHttpRequest2(url3) {
     });
   });
 }
-async function httpRequest2(url3, method, response, keepAlive = true) {
+async function httpRequest3(url3, method, response, keepAlive = true) {
   let agent;
   try {
     const { ProxyAgent } = await Promise.resolve().then(() => __toESM2(require_dist11(), 1));
@@ -90057,7 +90391,7 @@ async function httpRequest2(url3, method, response, keepAlive = true) {
   };
   const requestCallback = (res) => {
     if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-      httpRequest2(new URL22(res.headers.location), method, response);
+      httpRequest3(new URL22(res.headers.location), method, response);
       res.resume();
     } else {
       response(res);
@@ -90073,7 +90407,7 @@ function downloadFile2(url3, destinationPath, progressCallback, expectedHash) {
     let totalBytes = 0;
     const verifier = expectedHash ? new HashVerifier2 : null;
     try {
-      const request32 = await httpRequest2(url3, "GET", (response) => {
+      const request32 = await httpRequest3(url3, "GET", (response) => {
         if (response.statusCode !== 200) {
           const error40 = new Error(`Download failed: server returned code ${response.statusCode}. URL: ${url3}`);
           response.resume();
@@ -90124,7 +90458,7 @@ async function getJSON2(url3) {
 function getText32(url3) {
   return new Promise(async (resolve20, reject) => {
     try {
-      const request32 = await httpRequest2(url3, "GET", (response) => {
+      const request32 = await httpRequest3(url3, "GET", (response) => {
         let data2 = "";
         if (response.statusCode && response.statusCode >= 400) {
           return reject(new Error(`Got status code ${response.statusCode}`));
@@ -90989,7 +91323,7 @@ function computeSystemExecutablePath2(options) {
   const paths = resolveSystemExecutablePaths22(options.browser, options.platform, options.channel);
   for (const path142 of paths) {
     try {
-      accessSync2(path142);
+      accessSync3(path142);
       return path142;
     } catch {}
   }
@@ -91725,7 +92059,7 @@ function normalizeName2(name52) {
   return relative5;
 }
 function packTar2(sources, options = {}) {
-  const stream2 = new Readable3({ read() {} });
+  const stream2 = new Readable2({ read() {} });
   (async () => {
     const packer = createTarPacker2((chunk) => stream2.push(Buffer.from(chunk)), stream2.destroy.bind(stream2), () => stream2.push(null));
     const { dereference = false, filter: filter32, map: map22, baseDir, concurrency = cpus2().length || 8 } = options;
@@ -91767,7 +92101,7 @@ function packTar2(sources, options = {}) {
           if (result.body instanceof Uint8Array) {
             if (result.body.length > 0)
               packer.write(result.body);
-          } else if (result.body instanceof Readable3 || result.body instanceof ReadableStream)
+          } else if (result.body instanceof Readable2 || result.body instanceof ReadableStream)
             try {
               for await (const chunk of result.body) {
                 if (stream2.destroyed)
@@ -93023,7 +93357,7 @@ function ui2(opts) {
 }
 function sync_default2(start, callback) {
   let dir = resolve42(".", start);
-  let tmp, stats = statSync3(dir);
+  let tmp, stats = statSync5(dir);
   if (!stats.isDirectory()) {
     dir = dirname42(dir);
   }
@@ -98251,7 +98585,7 @@ function scanPath(name52) {
     ""
   ] : [""];
   const candidates = [];
-  for (const dir of pathValue.split(delimiter)) {
+  for (const dir of pathValue.split(delimiter2)) {
     if (!dir)
       continue;
     for (const ext of extensions) {
@@ -99733,7 +100067,7 @@ Process error: ${err.message}`;
           error: formatFfmpegError(exitCode, stderr)
         };
       }
-      const fileSize = existsSync7(outputPath) ? statSync4(outputPath).size : 0;
+      const fileSize = existsSync7(outputPath) ? statSync42(outputPath).size : 0;
       return { success: true, durationMs, fileSize };
     },
     getExitStatus: () => exitStatus,
@@ -103980,7 +104314,7 @@ function unwrapTemplate(html) {
 }
 function readKeyStat(videoPath) {
   try {
-    const stat22 = statSync5(videoPath);
+    const stat22 = statSync52(videoPath);
     return { mtimeMs: Math.floor(stat22.mtimeMs), size: stat22.size };
   } catch {
     return null;
@@ -104101,7 +104435,7 @@ function removeDir(path142) {
 }
 function collectGcEntry(dir, name52, now, minAgeMs, stats) {
   try {
-    const dirStat = statSync5(dir);
+    const dirStat = statSync52(dir);
     if (isPartialChild(name52) && now - dirStat.mtimeMs >= minAgeMs) {
       removeDir(dir);
       stats.agedPartialsRemoved += 1;
@@ -104109,7 +104443,7 @@ function collectGcEntry(dir, name52, now, minAgeMs, stats) {
     }
     let lastUseMs = dirStat.mtimeMs;
     try {
-      lastUseMs = statSync5(join12(dir, COMPLETE_SENTINEL)).mtimeMs;
+      lastUseMs = statSync52(join12(dir, COMPLETE_SENTINEL)).mtimeMs;
     } catch {}
     return { dir, size: directorySizeBytes(dir), lastUseMs, ageMs: now - lastUseMs };
   } catch {
@@ -104118,7 +104452,7 @@ function collectGcEntry(dir, name52, now, minAgeMs, stats) {
 }
 function gcSweepDue(rootDir, maxAgeMs) {
   try {
-    return Date.now() - statSync5(join12(rootDir, GC_MARKER)).mtimeMs > maxAgeMs;
+    return Date.now() - statSync52(join12(rootDir, GC_MARKER)).mtimeMs > maxAgeMs;
   } catch {
     return true;
   }
@@ -104685,7 +105019,7 @@ async function extractAllVideoFrames(videos, baseDir, options, signal, config22,
       return { work };
     const transform2 = work.sdrToHdrTransfer ? sdrToHdrTransformKey(work.sdrToHdrTransfer) : undefined;
     const keyDuration = resolveSegmentDuration(keyInput.end - keyInput.start, keyInput.mediaStart, work.metadata);
-    const lookup = lookupCacheEntry(cacheRootDir, {
+    const lookup2 = lookupCacheEntry(cacheRootDir, {
       videoPath: keyInput.videoPath,
       mtimeMs: keyInput.mtimeMs,
       size: keyInput.size,
@@ -104695,14 +105029,14 @@ async function extractAllVideoFrames(videos, baseDir, options, signal, config22,
       format: work.format,
       transform: transform2
     });
-    if (!lookup.hit) {
+    if (!lookup2.hit) {
       breakdown.cacheMisses += 1;
-      return { work, cacheTarget: { entry: lookup.entry, srcPath: keyInput.videoPath } };
+      return { work, cacheTarget: { entry: lookup2.entry, srcPath: keyInput.videoPath } };
     }
     breakdown.cacheHits += 1;
-    touchCacheEntry(lookup.entry);
+    touchCacheEntry(lookup2.entry);
     return {
-      result: rehydratePublishedCache(work, { entry: lookup.entry, srcPath: keyInput.videoPath })
+      result: rehydratePublishedCache(work, { entry: lookup2.entry, srcPath: keyInput.videoPath })
     };
   }
   async function extractDirectMiss(miss) {
@@ -104809,11 +105143,11 @@ async function extractAllVideoFrames(videos, baseDir, options, signal, config22,
   const uniqueOutcomes = /* @__PURE__ */ new Map;
   const cacheMisses = [];
   for (const work of uniqueWorks.values()) {
-    const lookup = lookupCacheFor(work);
-    if ("work" in lookup) {
-      cacheMisses.push(lookup);
+    const lookup2 = lookupCacheFor(work);
+    if ("work" in lookup2) {
+      cacheMisses.push(lookup2);
     } else {
-      uniqueOutcomes.set(work.dedupeKey, lookup);
+      uniqueOutcomes.set(work.dedupeKey, lookup2);
     }
   }
   const supersetPlan = planSupersetGroups(cacheMisses, options.fps);
@@ -112970,7 +113304,7 @@ async function extractHdrVideoFrames(args) {
       throw new Error(`HDR frame extraction failed for video "${videoId}". Aborting render to avoid shipping black HDR layers.`);
     }
     const frameSize = dims.width * dims.height * 6;
-    const fd = openSync22(rawPath, constants4.O_RDONLY | NO_FOLLOW_FLAG);
+    const fd = openSync22(rawPath, constants42.O_RDONLY | NO_FOLLOW_FLAG);
     let handedOff = false;
     try {
       const frameCount = Math.floor(fstatSync(fd).size / frameSize);
@@ -192754,15 +193088,15 @@ ${sourceUrlComment}
         }
         #initialize() {
           this.#request.on("redirect", (request32) => {
-            const httpRequest2 = _a102.from(request32, this.#frame, this.interception.enabled, this);
+            const httpRequest22 = _a102.from(request32, this.#frame, this.interception.enabled, this);
             this.#redirectChain.push(this);
             request32.once("success", () => {
-              this.#frame.page().trustedEmitter.emit("requestfinished", httpRequest2);
+              this.#frame.page().trustedEmitter.emit("requestfinished", httpRequest22);
             });
             request32.once("error", () => {
-              this.#frame.page().trustedEmitter.emit("requestfailed", httpRequest2);
+              this.#frame.page().trustedEmitter.emit("requestfailed", httpRequest22);
             });
-            httpRequest2.finalizeInterceptions();
+            httpRequest22.finalizeInterceptions();
           });
           this.#request.once("response", (data2) => {
             this.#response = BidiHTTPResponse2.from(data2, this, this.#frame.page().browser().cdpSupported);
@@ -193607,14 +193941,14 @@ ${sourceUrlComment}
               this.page().trustedEmitter.emit("framedetached", this);
             });
             this.browsingContext.on("request", (request32) => {
-              const httpRequest2 = BidiHTTPRequest2.from(request32, this, this.page().isNetworkInterceptionEnabled);
+              const httpRequest22 = BidiHTTPRequest2.from(request32, this, this.page().isNetworkInterceptionEnabled);
               request32.once("success", () => {
-                this.page().trustedEmitter.emit("requestfinished", httpRequest2);
+                this.page().trustedEmitter.emit("requestfinished", httpRequest22);
               });
               request32.once("error", () => {
-                this.page().trustedEmitter.emit("requestfailed", httpRequest2);
+                this.page().trustedEmitter.emit("requestfailed", httpRequest22);
               });
-              httpRequest2.finalizeInterceptions();
+              httpRequest22.finalizeInterceptions();
             });
             this.browsingContext.on("navigation", (navigation) => {
               navigation.once("fragment", () => {
@@ -193806,8 +194140,8 @@ ${sourceUrlComment}
                 return null;
               }
               const lastRequest = request32.lastRedirect ?? request32;
-              const httpRequest2 = requests2.get(lastRequest);
-              return httpRequest2.response();
+              const httpRequest22 = requests2.get(lastRequest);
+              return httpRequest22.response();
             }), raceWith2(timeout2(ms), fromAbortSignal2(signal), this.#detached$().pipe(map3(() => {
               throw new TargetCloseError2("Frame detached.");
             })))));
@@ -201083,8 +201417,8 @@ ${sourceUrlComment}
           }
           return debug32;
         }
-        function extend2(namespace, delimiter2) {
-          const newDebug = createDebug(this.namespace + (typeof delimiter2 === "undefined" ? ":" : delimiter2) + namespace);
+        function extend2(namespace, delimiter22) {
+          const newDebug = createDebug(this.namespace + (typeof delimiter22 === "undefined" ? ":" : delimiter22) + namespace);
           newDebug.log = this.log;
           return newDebug;
         }
@@ -203338,7 +203672,7 @@ ${sourceUrlComment}
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.Address6 = undefined;
       var common2 = __importStar2(require_common2());
-      var constants42 = __importStar2(require_constants3());
+      var constants422 = __importStar2(require_constants3());
       var constants6 = __importStar2(require_constants4());
       var helpers3 = __importStar2(require_helpers2());
       var ipv4_1 = require_ipv4();
@@ -203530,7 +203864,7 @@ ${sourceUrlComment}
         }
         static fromAddress4(address) {
           const address4 = new ipv4_1.Address4(address);
-          const mask6 = constants6.BITS - (constants42.BITS - address4.subnetMask);
+          const mask6 = constants6.BITS - (constants422.BITS - address4.subnetMask);
           return new _Address6(`::ffff:${address4.correctForm()}/${mask6}`);
         }
         static fromArpa(arpaFormAddress) {
@@ -203697,7 +204031,7 @@ ${sourceUrlComment}
           }
           const groups = address.split(":");
           const lastGroup = groups.slice(-1)[0];
-          const address4 = lastGroup.match(constants42.RE_ADDRESS);
+          const address4 = lastGroup.match(constants422.RE_ADDRESS);
           if (address4) {
             this.parsedAddress4 = address4[0];
             this.address4 = new ipv4_1.Address4(this.parsedAddress4);
@@ -204914,20 +205248,20 @@ ${sourceUrlComment}
         return options;
       };
       function parseSocksURL(url3) {
-        let lookup = false;
+        let lookup2 = false;
         let type = 5;
         const host = url3.hostname;
         const port = parseInt(url3.port, 10) || 1080;
         switch (url3.protocol.replace(":", "")) {
           case "socks4":
-            lookup = true;
+            lookup2 = true;
             type = 4;
             break;
           case "socks4a":
             type = 4;
             break;
           case "socks5":
-            lookup = true;
+            lookup2 = true;
             type = 5;
             break;
           case "socks":
@@ -204956,14 +205290,14 @@ ${sourceUrlComment}
             enumerable: false
           });
         }
-        return { lookup, proxy };
+        return { lookup: lookup2, proxy };
       }
       var SocksProxyAgent = class extends agent_base_1.Agent {
         constructor(uri, opts) {
           super(opts);
           const url3 = typeof uri === "string" ? new url_1.URL(uri) : uri;
-          const { proxy, lookup } = parseSocksURL(url3);
-          this.shouldLookup = lookup;
+          const { proxy, lookup: lookup2 } = parseSocksURL(url3);
+          this.shouldLookup = lookup2;
           this.proxy = proxy;
           this.timeout = opts?.timeout ?? null;
           this.socketOptions = opts?.socketOptions ?? null;
@@ -205795,10 +206129,10 @@ Closing reason: ${this._closingError.stack}`;
           return this["unix.group"];
         }
       };
-      function splitStringOnce(str, delimiter2) {
-        const pos = str.indexOf(delimiter2);
+      function splitStringOnce(str, delimiter22) {
+        const pos = str.indexOf(delimiter22);
         const a22 = str.substr(0, pos);
-        const b22 = str.substr(pos + delimiter2.length);
+        const b22 = str.substr(pos + delimiter22.length);
         return [a22, b22];
       }
       function testLine(line) {
@@ -229645,7 +229979,7 @@ ${allInlineStyles}`.replace(/\/\*[\s\S]*?\*\//g, "");
             init.body = new ReadableStream({
               async pull(controller) {
                 try {
-                  reader ||= Readable32.toWeb(incoming).getReader();
+                  reader ||= Readable3.toWeb(incoming).getReader();
                   const { done, value } = await reader.read();
                   if (done) {
                     controller.close();
@@ -229658,7 +229992,7 @@ ${allInlineStyles}`.replace(/\/\*[\s\S]*?\*\//g, "");
               }
             });
           } else {
-            init.body = Readable32.toWeb(incoming);
+            init.body = Readable3.toWeb(incoming);
           }
         }
         return new Request3(url3, init);
@@ -234140,7 +234474,7 @@ return ret;
     dirname: dirname11,
     basename: basename4,
     relative: relative22,
-    isAbsolute: isAbsolute5
+    isAbsolute: isAbsolute52
   };
   materializeFileSystem = {
     existsSync: existsSync17,
@@ -234392,7 +234726,7 @@ Check that each file referenced by data-composition-src contains valid HTML with
   init_src22();
   init_src22();
   init_src3();
-  NO_FOLLOW_FLAG = constants4.O_NOFOLLOW ?? 0;
+  NO_FOLLOW_FLAG = constants42.O_NOFOLLOW ?? 0;
   init_src22();
   init_src22();
   init_src22();
@@ -235179,13 +235513,36 @@ var init_render = __esm(() => {
 });
 
 // node_modules/@crabcode/multi-segment/src/browser.ts
-import { accessSync as accessSync3, constants as constants7, existsSync as existsSync39, mkdirSync as mkdirSync27, readdirSync as readdirSync16, statSync as statSync17 } from "fs";
-import { join as join55 } from "path";
-import { delimiter as delimiter2 } from "path";
+import {
+  accessSync as accessSync4,
+  constants as constants6,
+  createReadStream as createReadStream4,
+  createWriteStream as createWriteStream5,
+  existsSync as existsSync39,
+  mkdirSync as mkdirSync27,
+  mkdtempSync as mkdtempSync7,
+  readdirSync as readdirSync16,
+  rmSync as rmSync18,
+  statSync as statSync17
+} from "fs";
+import { createHash as createHash9 } from "crypto";
+import { createServer as createHttpServer } from "http";
+import { tmpdir as tmpdir8 } from "os";
+import { delimiter as delimiter3, join as join55 } from "path";
 import { spawnSync as spawnSync5 } from "child_process";
-function probeCandidate2(path16) {
+function escapeRegExp4(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function probeCandidate2(path16, requiredVersion) {
   const probe = probeBrowserExecutable(path16);
-  return probe.ok ? { path: path16, probe } : null;
+  if (!probe.ok)
+    return null;
+  if (requiredVersion) {
+    const versionRegex = requiredVersion === PINNED_CHROME_VERSION ? PINNED_CHROME_VERSION_REGEX : new RegExp(`(?:^|[^\\d.])${escapeRegExp4(requiredVersion)}(?:$|[^\\d.])`);
+    if (!probe.versionLine || !versionRegex.test(probe.versionLine))
+      return null;
+  }
+  return { path: path16, probe };
 }
 function probeBrowserExecutable(path16) {
   if (!isExecutableFile(path16))
@@ -235208,15 +235565,48 @@ ${result.stderr || ""}`.split(`
     return { ok: false, versionLine: null, error: error40 instanceof Error ? error40.message : String(error40) };
   }
 }
+function envCaseInsensitive(env3, name52) {
+  if (env3[name52])
+    return env3[name52];
+  const upper = name52.toUpperCase();
+  for (const [key3, value] of Object.entries(env3)) {
+    if (key3.toUpperCase() === upper && value)
+      return value;
+  }
+  return;
+}
+function systemBrowserCandidates(platform2 = process.platform, env3 = process.env) {
+  if (platform2 === "win32") {
+    const absolutePaths = [];
+    const programFiles = envCaseInsensitive(env3, "ProgramFiles");
+    const programFilesX86 = envCaseInsensitive(env3, "ProgramFiles(x86)");
+    const localAppData = envCaseInsensitive(env3, "LOCALAPPDATA");
+    for (const root2 of [programFiles, programFilesX86, localAppData]) {
+      if (!root2)
+        continue;
+      absolutePaths.push(join55(root2, "Google", "Chrome", "Application", "chrome.exe"));
+      absolutePaths.push(join55(root2, "Chromium", "Application", "chrome.exe"));
+    }
+    return {
+      pathNames: ["chrome-headless-shell", "chrome", "chromium"],
+      absolutePaths
+    };
+  }
+  return {
+    pathNames: ["chromium", "chromium-browser", "google-chrome"],
+    absolutePaths: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+  };
+}
 function resolveBrowserPath(cacheDir) {
   const env3 = process.env.HYPERFRAMES_BROWSER_PATH || process.env.PRODUCER_HEADLESS_SHELL_PATH || process.env.PUPPETEER_EXECUTABLE_PATH || process.env.CHROME_PATH;
   const fromEnv = env3 ? probeCandidate2(env3) : null;
   if (fromEnv) {
     return { ...fromEnv, source: "env", message: `Using browser from env: ${fromEnv.path}` };
   }
+  const pluginDataDir = process.env.CRABCODE_PLUGIN_DATA || process.env.WROKCODE_PLUGIN_DATA;
   const roots = [
     cacheDir,
-    process.env.CRABCODE_PLUGIN_DATA ? join55(process.env.CRABCODE_PLUGIN_DATA, "browsers") : null
+    pluginDataDir ? join55(pluginDataDir, "browsers") : null
   ].filter(Boolean);
   for (const root2 of roots) {
     const found = findBinary(root2, CHROME_NAMES, PINNED_CHROME_VERSION);
@@ -235224,13 +235614,15 @@ function resolveBrowserPath(cacheDir) {
       return { ...found, source: "cache", message: `Found browser in cache: ${found.path}` };
     }
   }
-  for (const name52 of [
-    "chromium",
-    "chromium-browser",
-    "google-chrome",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-  ]) {
-    const executable = name52.startsWith("/") ? probeCandidate2(name52) : findExecutableOnPath(name52);
+  const candidates = systemBrowserCandidates(process.platform, process.env);
+  for (const name52 of candidates.pathNames) {
+    const executable = findExecutableOnPath(name52);
+    if (executable) {
+      return { ...executable, source: "system", message: `Using system browser: ${executable.path}` };
+    }
+  }
+  for (const absolutePath of candidates.absolutePaths) {
+    const executable = probeCandidate2(absolutePath);
     if (executable) {
       return { ...executable, source: "system", message: `Using system browser: ${executable.path}` };
     }
@@ -235245,7 +235637,7 @@ function resolveBrowserPath(cacheDir) {
 function findBinary(root2, names, requiredVersion) {
   if (!existsSync39(root2))
     return null;
-  const wanted = new Set(names);
+  const wantedLower = new Set(names.map((name52) => name52.toLowerCase()));
   const pending = [root2];
   let visited = 0;
   while (pending.length && visited < 20000) {
@@ -235259,8 +235651,8 @@ function findBinary(root2, names, requiredVersion) {
     for (const entry of entries3) {
       visited += 1;
       const candidate = join55(current, entry.name);
-      if (entry.isFile() && wanted.has(entry.name) && (!requiredVersion || candidate.includes(requiredVersion))) {
-        const probed = probeCandidate2(candidate);
+      if (entry.isFile() && wantedLower.has(entry.name.toLowerCase()) && (!requiredVersion || candidate.includes(requiredVersion))) {
+        const probed = probeCandidate2(candidate, requiredVersion);
         if (probed)
           return probed;
       }
@@ -235271,10 +235663,12 @@ function findBinary(root2, names, requiredVersion) {
   return null;
 }
 function findExecutableOnPath(name52) {
-  for (const root2 of (process.env.PATH || "").split(delimiter2)) {
+  const rawPath = envCaseInsensitive(process.env, "PATH") || "";
+  for (const root2 of rawPath.split(delimiter3)) {
     if (!root2)
       continue;
-    const probed = probeCandidate2(join55(root2, process.platform === "win32" ? `${name52}.exe` : name52));
+    const targetName = process.platform === "win32" && !name52.toLowerCase().endsWith(".exe") ? `${name52}.exe` : name52;
+    const probed = probeCandidate2(join55(root2, targetName));
     if (probed)
       return probed;
   }
@@ -235284,23 +235678,156 @@ function isExecutableFile(path16) {
   try {
     if (!statSync17(path16).isFile())
       return false;
-    accessSync3(path16, process.platform === "win32" ? constants7.F_OK : constants7.X_OK);
+    accessSync4(path16, process.platform === "win32" ? constants6.F_OK : constants6.X_OK);
     return true;
   } catch {
     return false;
   }
 }
+function validateDownloadBaseUrl(rawBaseUrl) {
+  const parsed = new URL(rawBaseUrl);
+  const loopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
+    throw new Error(`browser download mirror must use https (got ${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("browser download mirror URL must not contain credentials");
+  }
+  return parsed.href.replace(/\/+$/, "");
+}
+async function downloadAndVerifyArchive(args) {
+  const res = await fetch(args.url, { redirect: "follow" });
+  if (!res.ok || !res.body) {
+    throw new Error(`archive download failed HTTP ${res.status} for ${args.url}`);
+  }
+  const declared = Number(res.headers.get("content-length") || 0);
+  if (Number.isFinite(declared) && declared > 0 && declared !== args.expectedByteLength) {
+    throw new Error(`archive byte length mismatch before download: expected ${args.expectedByteLength}, server declared ${declared}`);
+  }
+  const hash2 = createHash9("sha256");
+  const fileStream = createWriteStream5(args.destPath, { flags: "wx", mode: 384 });
+  const reader = res.body.getReader();
+  let received = 0;
+  let lastPercent = -1;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done)
+        break;
+      received += value.byteLength;
+      if (received > args.expectedByteLength) {
+        throw new Error(`archive download exceeded pinned size (${received} > ${args.expectedByteLength} bytes)`);
+      }
+      hash2.update(value);
+      if (!fileStream.write(value)) {
+        await new Promise((resolveDrain, rejectDrain) => {
+          fileStream.once("drain", resolveDrain);
+          fileStream.once("error", rejectDrain);
+        });
+      }
+      if (args.log && args.expectedByteLength > 0) {
+        const pct = Math.floor(received / args.expectedByteLength * 100);
+        if (pct !== lastPercent && pct % 10 === 0) {
+          lastPercent = pct;
+          args.log(`download ${pct}%`);
+        }
+      }
+    }
+    await new Promise((resolveEnd, rejectEnd) => {
+      fileStream.once("error", rejectEnd);
+      fileStream.end(() => resolveEnd());
+    });
+  } catch (error40) {
+    fileStream.destroy();
+    rmSync18(args.destPath, { force: true });
+    await reader.cancel().catch(() => {});
+    throw error40;
+  } finally {
+    reader.releaseLock();
+  }
+  const actualSha256 = hash2.digest("hex");
+  if (received !== args.expectedByteLength || actualSha256 !== args.expectedSha256.toLowerCase()) {
+    rmSync18(args.destPath, { force: true });
+    throw new Error(`archive integrity check failed (expected sha256=${args.expectedSha256} bytes=${args.expectedByteLength}, got sha256=${actualSha256} bytes=${received})`);
+  }
+}
+async function startVerifiedArchiveServer(expectedRoute, archivePath, byteLength) {
+  const server = createHttpServer((req, res) => {
+    const reqPath = new URL(req.url || "/", "http://127.0.0.1").pathname;
+    if (req.method !== "GET" && req.method !== "HEAD" || reqPath !== expectedRoute) {
+      res.writeHead(404).end("Not found");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/zip",
+      "Content-Length": String(byteLength),
+      "Cache-Control": "no-store"
+    });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    const stream = createReadStream4(archivePath);
+    stream.on("error", () => {
+      if (!res.headersSent)
+        res.writeHead(500);
+      res.end();
+    });
+    stream.pipe(res);
+  });
+  await new Promise((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejectListen);
+      resolveListen();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    server.close();
+    throw new Error("failed to bind ephemeral loopback server for verified browser archive");
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise((resolveClose) => server.close(() => resolveClose()))
+  };
+}
 async function ensureBrowser(opts) {
-  const existing = resolveBrowserPath(opts.cacheDir);
-  if (existing.path)
-    return existing;
+  if (!opts.forceDownload) {
+    const existing = resolveBrowserPath(opts.cacheDir);
+    if (existing.path)
+      return existing;
+  }
   mkdirSync27(opts.cacheDir, { recursive: true });
   const log = opts.log ?? ((m) => process.stderr.write(`[browser] ${m}
 `));
   const platform2 = opts.platform ?? detectPlatform();
-  const mirror = opts.mirrorBase ?? process.env.CRABCODE_CHROME_MIRROR ?? "";
-  log(`Installing chrome-headless-shell ${PINNED_CHROME_VERSION} for ${platform2} (mirror=${mirror || "default"})\u2026`);
+  const expectedDigest = opts.expectedDigestOverride ?? PINNED_CHROME_ARCHIVE_DIGESTS[platform2];
+  if (!expectedDigest) {
+    return {
+      path: null,
+      source: "missing",
+      message: `Browser install refused: no pinned SHA-256 digest exists for chrome-headless-shell ${PINNED_CHROME_VERSION} on ${platform2}. Install Chromium manually and set HYPERFRAMES_BROWSER_PATH.`,
+      probe: null
+    };
+  }
+  const rawMirror = opts.mirrorBase ?? process.env.CRABCODE_CHROME_MIRROR ?? process.env.WROKCODE_CHROME_MIRROR ?? "";
+  const sourceBase = validateDownloadBaseUrl(rawMirror || OFFICIAL_CHROME_BASE_URL);
+  const archiveRelPath = `${PINNED_CHROME_VERSION}/${platform2}/chrome-headless-shell-${platform2}.zip`;
+  const archiveUrl = `${sourceBase}/${archiveRelPath}`;
+  log(`Downloading & verifying chrome-headless-shell ${PINNED_CHROME_VERSION} for ${platform2} (source=${rawMirror || "official"})\u2026`);
+  const tempDir = mkdtempSync7(join55(tmpdir8(), "crabcode-browser-verify-"));
+  const archivePath = join55(tempDir, `chrome-headless-shell-${platform2}.zip`);
+  let loopback = null;
   try {
+    await downloadAndVerifyArchive({
+      url: archiveUrl,
+      destPath: archivePath,
+      expectedSha256: expectedDigest.sha256,
+      expectedByteLength: expectedDigest.byteLength,
+      log
+    });
+    loopback = await startVerifiedArchiveServer(`/${archiveRelPath}`, archivePath, expectedDigest.byteLength);
     const { Browser: Browser8, BrowserPlatform: BrowserPlatform3, install: install3 } = await Promise.resolve().then(() => (init_main(), exports_main));
     const platformMap = {
       "mac-arm64": BrowserPlatform3.MAC_ARM,
@@ -235314,17 +235841,13 @@ async function ensureBrowser(opts) {
       buildId: PINNED_CHROME_VERSION,
       cacheDir: opts.cacheDir,
       platform: platformMap[platform2],
-      baseUrl: mirror || undefined,
-      downloadProgressCallback: (downloaded, total) => {
-        if (total > 0)
-          log(`download ${Math.floor(downloaded / total * 100)}%`);
-      }
+      baseUrl: loopback.baseUrl
     });
-    const probed = installed.executablePath ? probeCandidate2(installed.executablePath) : null;
+    const probed = installed.executablePath ? probeCandidate2(installed.executablePath, PINNED_CHROME_VERSION) : null;
     if (probed) {
       process.env.HYPERFRAMES_BROWSER_PATH = probed.path;
       process.env.PRODUCER_HEADLESS_SHELL_PATH = probed.path;
-      return { ...probed, source: "cache", message: `Installed browser: ${probed.path}` };
+      return { ...probed, source: "cache", message: `Installed verified browser: ${probed.path}` };
     }
   } catch (error40) {
     return {
@@ -235333,17 +235856,20 @@ async function ensureBrowser(opts) {
       message: `Browser install failed: ${error40 instanceof Error ? error40.message : String(error40)}. Set HYPERFRAMES_BROWSER_PATH or install chromium manually.`,
       probe: null
     };
+  } finally {
+    await loopback?.close().catch(() => {});
+    rmSync18(tempDir, { recursive: true, force: true });
   }
   const after3 = resolveBrowserPath(opts.cacheDir);
   if (after3.path) {
     process.env.HYPERFRAMES_BROWSER_PATH = after3.path;
     process.env.PRODUCER_HEADLESS_SHELL_PATH = after3.path;
-    return { ...after3, message: `Installed browser: ${after3.path}` };
+    return { ...after3, message: `Installed verified browser: ${after3.path}` };
   }
   return {
     path: null,
     source: "missing",
-    message: "Browser install reported success but binary not found in cache.",
+    message: "Browser install reported success but verified binary not found in cache.",
     probe: null
   };
 }
@@ -235362,12 +235888,36 @@ function detectPlatform() {
     return "win64";
   throw new Error(`unsupported browser platform: ${p}/${a3}`);
 }
-var PINNED_CHROME_VERSION = "150.0.7871.24", CHROME_NAMES;
+var PINNED_CHROME_VERSION = "150.0.7871.24", OFFICIAL_CHROME_BASE_URL = "https://storage.googleapis.com/chrome-for-testing-public", PINNED_CHROME_ARCHIVE_DIGESTS, PINNED_CHROME_VERSION_REGEX, CHROME_NAMES;
 var init_browser = __esm(() => {
+  PINNED_CHROME_ARCHIVE_DIGESTS = Object.freeze({
+    "mac-arm64": {
+      sha256: "dc0c41987be926773db9e12e65210b04fac46def7c2eda4c4eb175a0c4691e6a",
+      byteLength: 98934987
+    },
+    "mac-x64": {
+      sha256: "76c6814ac2ed02ce831e826e39144a95d8ead1c97b3369ab4d062cada5f1aff0",
+      byteLength: 104114344
+    },
+    linux64: {
+      sha256: "6f9dacf393d99c3115a88a7bdde99167a92c9856cbd1c2187ca76cd471d5a2da",
+      byteLength: 120420722
+    },
+    win64: {
+      sha256: "c53643fe643db901377d967d33f7a6b42b2b565b674db1e95bbe505c2a41fa27",
+      byteLength: 120450496
+    }
+  });
+  PINNED_CHROME_VERSION_REGEX = new RegExp(`(?:^|[^\\d.])${escapeRegExp4(PINNED_CHROME_VERSION)}(?:$|[^\\d.])`);
   CHROME_NAMES = [
     "chrome-headless-shell",
+    "chrome-headless-shell.exe",
     "headless_shell",
+    "headless_shell.exe",
+    "chrome",
+    "chrome.exe",
     "chromium",
+    "chromium.exe",
     "chromium-browser",
     "google-chrome",
     "Google Chrome"
@@ -235378,11 +235928,16 @@ var init_browser = __esm(() => {
 var exports_src = {};
 __export(exports_src, {
   validateProducerBaseUrl: () => validateProducerBaseUrl,
+  unwrapIpv4MappedIp: () => unwrapIpv4MappedIp,
+  systemBrowserCandidates: () => systemBrowserCandidates,
+  setProducerDnsResolverForTest: () => setProducerDnsResolverForTest,
   runFfmpeg: () => runFfmpeg,
   resolveSafeOutputPath: () => resolveSafeOutputPath,
+  resolveFfprobePath: () => resolveFfprobePath,
   resolveFfmpegPathDetailed: () => resolveFfmpegPathDetailed,
   resolveFfmpegPath: () => resolveFfmpegPath,
   resolveBrowserPath: () => resolveBrowserPath,
+  resetFfmpegCacheForTest: () => resetFfmpegCacheForTest,
   reserveOutputFile: () => reserveOutputFile,
   renderViaProducerHttp: () => renderViaProducerHttp,
   renderMultiSegment: () => renderMultiSegment,
@@ -235395,9 +235950,15 @@ __export(exports_src, {
   isAlreadyWrappedComposition: () => isAlreadyWrappedComposition,
   generateToneAudio: () => generateToneAudio,
   generateSilentAudio: () => generateSilentAudio,
+  findBinary: () => findBinary,
   ensureBrowser: () => ensureBrowser,
+  downloadAndVerifyArchive: () => downloadAndVerifyArchive,
   concatVideos: () => concatVideos,
-  assertPathUnderRoots: () => assertPathUnderRoots
+  classifyProducerIp: () => classifyProducerIp,
+  assertPathUnderRoots: () => assertPathUnderRoots,
+  PINNED_CHROME_VERSION: () => PINNED_CHROME_VERSION,
+  PINNED_CHROME_ARCHIVE_DIGESTS: () => PINNED_CHROME_ARCHIVE_DIGESTS,
+  CHROME_NAMES: () => CHROME_NAMES
 });
 var init_src4 = __esm(() => {
   init_render();
@@ -254021,7 +254582,7 @@ import { randomUUID as randomUUID5 } from "crypto";
 
 // src/paths.ts
 init_src4();
-import { delimiter as delimiter3, join as join56, resolve as resolve25, sep as sep8 } from "path";
+import { delimiter as delimiter4, join as join56, resolve as resolve25, sep as sep8 } from "path";
 import { chmodSync, mkdirSync as mkdirSync28, realpathSync as realpathSync3, statSync as statSync18 } from "fs";
 import { randomUUID as randomUUID4 } from "crypto";
 function privateDir(path16) {
@@ -254062,7 +254623,7 @@ function safeWorkFile(name52, extension) {
   });
 }
 function allowedAudioRoots() {
-  const configured = (process.env.CRABCODE_HTML_VIDEO_AUDIO_ROOTS || process.env.WROKCODE_HTML_VIDEO_AUDIO_ROOTS || "").split(delimiter3).map((root2) => root2.trim()).filter(Boolean);
+  const configured = (process.env.CRABCODE_HTML_VIDEO_AUDIO_ROOTS || process.env.WROKCODE_HTML_VIDEO_AUDIO_ROOTS || "").split(delimiter4).map((root2) => root2.trim()).filter(Boolean);
   return [inputsDir(), ...configured];
 }
 function resolveAllowedAudioPath(filePath) {
@@ -254248,7 +254809,7 @@ async function handler7(raw2, context3 = {}) {
 
 // src/tools/doctor.ts
 init_src4();
-import { createHash as createHash9 } from "crypto";
+import { createHash as createHash11 } from "crypto";
 import { existsSync as existsSync41, readFileSync as readFileSync20 } from "fs";
 import { basename as basename8, dirname as dirname25, isAbsolute as isAbsolute10, join as join58, resolve as resolve26 } from "path";
 
@@ -254525,7 +255086,7 @@ function verifyProducerRuntimeAssets() {
     const runtimePath = resolve26(dirname25(manifestPath), file2);
     if (!existsSync41(runtimePath))
       throw new Error("runtime IIFE is missing");
-    const actual = createHash9("sha256").update(readFileSync20(runtimePath)).digest("hex");
+    const actual = createHash11("sha256").update(readFileSync20(runtimePath)).digest("hex");
     if (actual !== expected)
       throw new Error("runtime IIFE checksum mismatch");
     return { ok: true, manifestPath, runtimePath };
@@ -254541,7 +255102,7 @@ function verifyProducerRuntimeAssets() {
 
 // src/tools/previewFrame.ts
 init_src();
-import { writeFileSync as writeFileSync18, existsSync as existsSync43, rmSync as rmSync18 } from "fs";
+import { writeFileSync as writeFileSync18, existsSync as existsSync43, rmSync as rmSync19 } from "fs";
 import { isAbsolute as isAbsolute11 } from "path";
 import { randomUUID as randomUUID6 } from "crypto";
 init_src4();
@@ -254655,8 +255216,8 @@ async function handler9(raw2, context3 = {}) {
       }
     } catch (error40) {
       if (htmlWritten)
-        rmSync18(htmlPath, { force: true });
-      rmSync18(mp4Path, { force: true });
+        rmSync19(htmlPath, { force: true });
+      rmSync19(mp4Path, { force: true });
       return fail("preview_render_failed", error40 instanceof Error ? error40.message : String(error40));
     } finally {
       cancellation.dispose();

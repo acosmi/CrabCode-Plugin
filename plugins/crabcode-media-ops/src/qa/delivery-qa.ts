@@ -1,13 +1,12 @@
 import type { Browser, Page } from '@playwright/test'
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { createRequire } from 'node:module'
 import { lstat, mkdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { resolveDataDir } from '../storage.ts'
 import { artifactRef, sha256Bytes, writeJson } from './artifacts.ts'
 import type { DeliveryQaResult, QaArtifactRef, QaCheckResult, QaStatus, QaToolVersions } from './types.ts'
 
@@ -85,12 +84,14 @@ function qaCandidateRoots(): QaCandidateRoot[] {
     return [{ source: 'env:MEDIAOPS_QA_RUNTIME_DIR', rawPath: resolve(envRoot), external: true }]
   }
   const roots: QaCandidateRoot[] = []
-  const dataDirInfo = resolveDataDir()
+  // Read MEDIAOPS_DATA_DIR directly instead of importing storage.ts (bun:sqlite)
+  // so Playwright's Node.js runner (qa:release) can import delivery-qa.ts cleanly.
   // Never load executable JS/JAR code from the non-durable /tmp fallback dir.
-  if (!dataDirInfo.usedFallback) {
+  const explicitDataDir = process.env.MEDIAOPS_DATA_DIR?.trim()
+  if (explicitDataDir) {
     roots.push({
       source: 'data-dir:qa-runtime',
-      rawPath: resolve(dataDirInfo.dir, 'qa-runtime'),
+      rawPath: resolve(explicitDataDir, 'qa-runtime'),
       external: true,
     })
   }
@@ -403,11 +404,37 @@ async function loadAxeBuilder(): Promise<typeof import('@axe-core/playwright')['
   }
 }
 
+function findExecutableOnPath(binName: string): string | null {
+  if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+    return Bun.which(binName) ?? null
+  }
+  const rawPath = process.env.PATH || process.env.Path || ''
+  if (!rawPath) return null
+  const extensions = process.platform === 'win32'
+    ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').map((ext) => ext.trim()).filter(Boolean)
+    : ['']
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue
+    for (const ext of extensions) {
+      const candidateName = ext && !binName.toLowerCase().endsWith(ext.toLowerCase()) ? `${binName}${ext}` : binName
+      const candidate = resolve(dir, candidateName)
+      try {
+        if (!statSync(candidate).isFile()) continue
+        accessSync(candidate, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
+        return candidate
+      } catch {
+        // Continue scanning PATH.
+      }
+    }
+  }
+  return null
+}
+
 export async function probeJavaRuntime(javaBinOverride?: string): Promise<JavaRuntimeProbe> {
   const rawBin = (javaBinOverride ?? process.env.MEDIAOPS_QA_JAVA?.trim()) || 'java'
   const executable = isAbsolute(rawBin)
     ? (existsSync(rawBin) ? rawBin : null)
-    : (Bun.which(rawBin) ?? null)
+    : findExecutableOnPath(rawBin)
   if (!executable) {
     return {
       installed: false,
